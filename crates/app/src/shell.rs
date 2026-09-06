@@ -25520,7 +25520,21 @@ mod tests {
             let (tx, _rx) = relm4::channel();
             install_pull_refresh(&scroll, &list, &bubble, &window, &scroll.vadjustment(), &tx);
             window.present();
-            pump(25);
+            // Wait for allocation and several real frames before timing gestures.
+            // A cold renderer or compositor can take longer than 25 ms to map.
+            let ready_frames = Rc::new(Cell::new(0u32));
+            let frames = Rc::clone(&ready_frames);
+            let ready_tick = list.add_tick_callback(move |_, _| {
+                frames.set(frames.get() + 1);
+                glib::ControlFlow::Continue
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ready_frames.get() < 4 && Instant::now() < deadline {
+                pump(10);
+            }
+            ready_tick.remove();
+            assert!(window.is_mapped() && list.width() > 0);
+            assert!(ready_frames.get() >= 4, "compositor must deliver frames");
             let controllers = scroll.observe_controllers();
             let wheel = (0..controllers.n_items())
                 .filter_map(|i| controllers.item(i))
