@@ -800,8 +800,11 @@ struct PullRefreshState {
 }
 
 impl PullRefreshState {
-    fn begin(&mut self, at_top: bool) {
-        self.active = at_top && !self.cooling;
+    /// `armed` is the caller's whole decision about where this drag
+    /// started -- see [`pull_drag_arms`]. The state only adds the one
+    /// thing it owns: a burst still cooling down does not arm again.
+    fn begin(&mut self, armed: bool) {
+        self.active = armed && !self.cooling;
         self.distance = 0.0;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -832,6 +835,147 @@ impl PullRefreshState {
         }
         triggered
     }
+}
+
+/// T-173: how far the cards themselves move under the pull. The owner:
+/// "when you refresh by dragging down, the message cards should be pulled
+/// down smoothly too, and spring back into place when let go."
+///
+/// Not one for one with the finger: a rubber band that starts out almost
+/// following it (the slope at zero is `MAX / SOFT`) and has all but stopped
+/// by the end of the pull. Moving the list the whole 128 px opens a gap
+/// above the first card the height of half a row, and that reads as "the
+/// list slid away", not as "the list is being stretched".
+const PULL_LIST_MAX: f64 = 96.0;
+const PULL_LIST_SOFT: f64 = 110.0;
+
+fn pull_list_offset(distance: f64) -> i32 {
+    let distance = distance.max(0.0);
+    (PULL_LIST_MAX * (1.0 - (-distance / PULL_LIST_SOFT).exp())).round() as i32
+}
+
+/// T-173: the spring back -- a damped bounce, `start * e^(-decay t) *
+/// |cos(freq t)|`, sampled a frame at a time.
+///
+/// The absolute value is the whole trick, and it is there because a GTK
+/// margin cannot go negative: the cards have a hard stop at their own
+/// place and cannot swing above it. So the half of the swing that would
+/// go past the stop is reflected instead of clipped, and what the eye
+/// gets is the thing that actually happens to a stretched list -- it
+/// snaps back, hits the stop, rebounds about a quarter of the way, and
+/// settles. Clipping that half to zero instead left a sixth of a second
+/// of nothing between the snap and a 4 px twitch, which reads as a
+/// stutter rather than as a spring.
+///
+/// The linear `fade` is what makes the tail land on exactly zero; a bare
+/// exponential still had a couple of pixels left at the end of the window,
+/// and stopping there is a jump the eye catches.
+const PULL_SPRING_MS: u64 = 16;
+const PULL_SPRING_FRAMES: usize = 26;
+const PULL_SPRING_DECAY: f64 = 8.0;
+const PULL_SPRING_FREQ: f64 = 22.0;
+
+#[cfg(test)]
+fn pull_spring_offset(start: f64, step: usize) -> Option<i32> {
+    pull_spring_at(start, step as f64 * PULL_SPRING_MS as f64)
+}
+
+fn pull_spring_at(start: f64, elapsed_ms: f64) -> Option<i32> {
+    let step = elapsed_ms / PULL_SPRING_MS as f64;
+    if start <= 0.0 || step >= PULL_SPRING_FRAMES as f64 {
+        return None;
+    }
+    let seconds = step * PULL_SPRING_MS as f64 / 1000.0;
+    let fade = 1.0 - step / PULL_SPRING_FRAMES as f64;
+    let swing = (-PULL_SPRING_DECAY * seconds).exp() * (PULL_SPRING_FREQ * seconds).cos().abs();
+    Some((start * fade * swing).round() as i32)
+}
+
+/// T-172: покадровая анимация пузыря с пёрышком. The owner drew it as an
+/// SVG with CSS keyframes; GTK draws one static frame of an icon and runs
+/// neither CSS animations nor SMIL, so `scripts/gen-feather-frames.py`
+/// renders that drawing out into frames and the shell swaps icons.
+///
+/// Four sequences: the bubble growing under the pull (chosen by how far
+/// the list is pulled, not by a clock), the burst when it is let go, the
+/// turn that lasts as long as the mail is on the wire, and the feather
+/// flying off when it lands. Each has a `-light` and a `-dark` cut: the
+/// icon is a coloured one, not symbolic, because recolouring glass to a
+/// single ink leaves nothing of it.
+const REFRESH_PULL_FRAMES: usize = 24;
+const REFRESH_BURST_FRAMES: usize = 16;
+const REFRESH_SPIN_FRAMES: usize = 24;
+const REFRESH_OUTRO_FRAMES: usize = 8;
+/// The side of the frame on screen. The glass inside it is smaller --
+/// about 31 to 39 px as it grows -- because the frame also has to hold
+/// the shards of the burst.
+const REFRESH_BUBBLE_PX: i32 = 52;
+/// 33 ms a frame: 30 frames a second, a turn in 790 ms.
+const REFRESH_FRAME_MS: u64 = 33;
+/// T-176: local acknowledgement, independent of how long the server takes.
+const REFRESH_FEEDBACK_MS: u64 = 500;
+const REFRESH_FADE_MS: u64 = 160;
+
+/// T-172: which cut of the frames to draw. `apply_gtk_color_scheme` writes
+/// the resolved theme into this property, so it is the shell's own answer
+/// about light or dark, not a second guess at the desktop's.
+fn refresh_frames_dark() -> bool {
+    gtk::Settings::default().is_some_and(|settings| settings.is_gtk_application_prefer_dark_theme())
+}
+
+fn refresh_icon(phase: &str, frame: usize, dark: bool) -> String {
+    let cut = if dark { "dark" } else { "light" };
+    format!("fm-refresh-{phase}-{frame}-{cut}")
+}
+
+/// T-172: which growth frame the pull is on. The bubble grows with the
+/// distance pulled, so the frame is the progress towards the threshold --
+/// the owner asked for the animation to follow the scroll position rather
+/// than run on its own clock.
+fn refresh_pull_icon(progress: f64, dark: bool) -> String {
+    let last = REFRESH_PULL_FRAMES - 1;
+    let frame = (progress.clamp(0.0, 1.0) * last as f64).round() as usize;
+    refresh_icon("pull", frame.min(last) + 1, dark)
+}
+
+/// T-172: frame `tick` of the refresh, counted from the release.
+///
+/// Maps the bundled sequences to icons. T-176 uses the bounded burst with
+/// an opacity fade; the spin/outro mappings remain for bundled-frame coverage.
+fn refresh_frame_icon(tick: usize, outro_from: Option<usize>, dark: bool) -> Option<String> {
+    if let Some(start) = outro_from {
+        let step = tick.saturating_sub(start);
+        return (step < REFRESH_OUTRO_FRAMES).then(|| refresh_icon("outro", step + 1, dark));
+    }
+    if tick < REFRESH_BURST_FRAMES {
+        return Some(refresh_icon("burst", tick + 1, dark));
+    }
+    let turn = (tick - REFRESH_BURST_FRAMES) % REFRESH_SPIN_FRAMES;
+    Some(refresh_icon("spin", turn + 1, dark))
+}
+
+fn refresh_feedback_opacity(elapsed_ms: u64) -> Option<f64> {
+    if elapsed_ms >= REFRESH_FEEDBACK_MS {
+        return None;
+    }
+    let fade_start = REFRESH_FEEDBACK_MS - REFRESH_FADE_MS;
+    let t = elapsed_ms.saturating_sub(fade_start) as f64 / REFRESH_FADE_MS as f64;
+    Some(1.0 - t * t * (3.0 - 2.0 * t))
+}
+
+/// T-172: may a drag that started here arm pull-to-refresh?
+///
+/// The owner grabbed the scrollbar, dragged the list down and got the
+/// refresh bubble, then a refresh on release -- the drag gesture sits on
+/// the scrolled window in the capture phase, so it saw a press meant for
+/// the scrollbar as a pull. Dragging a scrollbar is asking to move
+/// through the list, never to reload it.
+///
+/// The list body stays armed everywhere, not only over blank space: a
+/// full folder has no blank space, and pull-to-refresh that only worked
+/// on short folders would be a stranger rule than none.
+fn pull_drag_arms(at_top: bool, on_scrollbar: bool) -> bool {
+    at_top && !on_scrollbar
 }
 
 /// T-125: the name stamped on the account menu's "All accounts" row, so
@@ -1030,6 +1174,12 @@ pub struct App {
     /// refresh to fetch the now-restored row back into the virtualized
     /// list. Other sync refreshes retain their lightweight repaint path.
     sync_refresh_reload_list: bool,
+    /// T-170: a sidebar recount landed while a row's `⋮` menu was open and
+    /// was held back. `refill` removes every row, and the open menu is a
+    /// child of one of them, so applying the recount then would have shut
+    /// the menu under the owner's hand. Cleared by the rebuild that
+    /// `Msg::NavMenuClosed` asks for once the menu is gone.
+    nav_refill_deferred: bool,
     /// T-090: whether this window is the active one, tracked from the
     /// root window's `notify::is-active` signal (see `App::init`) so the
     /// worker's `PowerState::app_backgrounded` has a source -- the app
@@ -1435,6 +1585,8 @@ pub struct App {
     /// prevents a 500ms poll from stacking dialogs or replaying a response.
     mcp_confirmation_showing: Option<i64>,
     available_update: Option<(String, String)>,
+    update_check_in_flight: bool,
+    last_update_check: Option<UpdateCheck>,
     folder: String,
     selected: String,
     /// T-036: stable, id-based bulk selection. GTK's MultiSelection stores
@@ -2335,15 +2487,14 @@ impl App {
         } = &prepared
         {
             let dark = self.store.theme.resolve(prefer_dark()) == Theme::Dark;
-            let html = wrap_sanitized_document(
-                sanitized,
-                *allow_remote_images,
-                HtmlPalette::for_dark(dark),
-            );
+            // T-171: the letter's own palette, which follows the shell's
+            // dark theme only for letters that do not paint their own.
+            let palette = HtmlPalette::for_message(dark, sanitized);
+            let html = wrap_sanitized_document(sanitized, *allow_remote_images, palette);
             let html_view = self.ensure_html_view(sender);
             html_view.set_allow_remote(*allow_remote_images);
             bodylog!("webview LOAD  {} bytes of sanitized html", html.len());
-            html_view.load(&html, HtmlPalette::for_dark(dark));
+            html_view.load(&html, palette);
         } else {
             self.destroy_html_view();
         }
@@ -2373,10 +2524,10 @@ impl App {
             return;
         };
         let dark = self.store.theme.resolve(prefer_dark()) == Theme::Dark;
-        let html =
-            wrap_sanitized_document(sanitized, *allow_remote_images, HtmlPalette::for_dark(dark));
-        self.ensure_html_view(sender)
-            .load(&html, HtmlPalette::for_dark(dark));
+        // T-171: same rule on a theme switch as on the first load.
+        let palette = HtmlPalette::for_message(dark, sanitized);
+        let html = wrap_sanitized_document(sanitized, *allow_remote_images, palette);
+        self.ensure_html_view(sender).load(&html, palette);
     }
 
     fn parent_window(&self) -> Option<gtk::Window> {
@@ -2419,26 +2570,7 @@ impl App {
         let dialog = gtk::AlertDialog::builder().build();
         dialog.set_modal(true);
         dialog.set_message("Allow local MCP action?");
-        let detail = match request.capability.as_str() {
-            "send_draft" => "An MCP client asks to queue a draft for sending.".to_owned(),
-            "delete_message" => "An MCP client asks to move a conversation to Trash.".to_owned(),
-            "bulk_delete" => {
-                format!(
-                    "An MCP client asks to move {} conversations to Trash.",
-                    request.target_count
-                )
-            }
-            "bulk_permanent_delete" => {
-                format!(
-                    "An MCP client asks to permanently delete {} conversations.",
-                    request.target_count
-                )
-            }
-            "permanent_delete" => {
-                "An MCP client asks to permanently delete a conversation.".to_owned()
-            }
-            _ => "An MCP client asks for a protected action.".to_owned(),
-        };
+        let detail = mcp_confirmation_detail(&request.capability, request.target_count);
         dialog.set_detail(&detail);
         // The visible names are the native dialog buttons' accessible names.
         // Deny is both default and cancel, so keyboard Escape fails closed
@@ -4217,6 +4349,16 @@ impl App {
     ) {
         self.folders_cache = folders;
         self.chip_folders = chip_folders;
+        // T-170: `refill` below removes every row, and a row's open `⋮`
+        // menu is a child of the row -- so a recount landing mid-menu
+        // closed the menu under the owner's hand, with no `closed` signal
+        // to be seen, and left the pointer sitting on whatever rebuilt row
+        // appeared under it. The recount is held instead and re-asked for
+        // when the menu closes; the caches above are current either way.
+        let menu_open = nav_menu_open(&self.system_nav) || nav_menu_open(&self.custom_nav);
+        if !nav_refill_now(menu_open, &mut self.nav_refill_deferred) {
+            return;
+        }
         let (system, custom) = nav_specs(&self.folders_cache, &self.folder);
         refill(&self.system_nav, sender, system);
         refill(&self.custom_nav, sender, custom);
@@ -4517,10 +4659,17 @@ impl App {
             self.settings_pane.remove(&child);
         }
         for page in SettingsPage::ALL {
-            let btn = gtk::Button::with_label(page.label());
-            if let Some(label) = btn.child().and_downcast::<gtk::Label>() {
-                label.set_xalign(0.0);
-            }
+            let btn = gtk::Button::new();
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let icon = gtk::Image::from_icon_name(page.icon());
+            icon.set_pixel_size(18);
+            let label = gtk::Label::new(Some(page.label()));
+            label.set_xalign(0.0);
+            content.append(&icon);
+            content.append(&label);
+            content.set_can_target(false);
+            btn.set_child(Some(&content));
+            btn.update_property(&[gtk::accessible::Property::Label(page.label())]);
             btn.add_css_class("nav-item");
             if *page == self.settings_page {
                 btn.add_css_class("active");
@@ -5098,7 +5247,13 @@ impl App {
                 self.settings_pane.append(&blurb);
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 row.add_css_class("setting-row");
-                let check = gtk::Button::with_label("Check for updates");
+                let check = gtk::Button::with_label(if self.update_check_in_flight {
+                    "Checking…"
+                } else {
+                    "Check for updates"
+                });
+                check.set_sensitive(!self.update_check_in_flight);
+                check.update_property(&[gtk::accessible::Property::Label("Check for updates")]);
                 check.add_css_class("ghost");
                 check.add_css_class("pill");
                 let tx = sender.input_sender().clone();
@@ -5112,6 +5267,14 @@ impl App {
                     row.append(&download);
                 }
                 self.settings_pane.append(&row);
+                let status = gtk::Label::new(Some(&update_check_caption(
+                    self.update_check_in_flight,
+                    self.last_update_check.as_ref(),
+                )));
+                status.add_css_class("update-check-status");
+                status.set_xalign(0.0);
+                status.set_wrap(true);
+                self.settings_pane.append(&status);
             }
             SettingsPage::Diagnostics => {
                 // T-087: every field below reads what is actually
@@ -5687,7 +5850,7 @@ impl App {
     }
 
     /// T-132: what the bar is filled to, `None` when there is no fraction
-    /// to show and the bar itself stays hidden.
+    /// to show; ordinary active passes use an indeterminate activity bar.
     fn sync_progress_fraction(&self) -> Option<f64> {
         self.sync_progress.map(|progress| progress.fraction())
     }
@@ -7107,6 +7270,40 @@ fn default_db_path() -> std::path::PathBuf {
         })
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     base.join("feathermail").join("mail.db")
+}
+
+/// T-169: the one sentence a person reads before allowing a high-risk MCP
+/// action, so it is written apart from the dialog and can be asserted as
+/// text rather than as source. The two single-object capabilities already
+/// spell their sentence out by hand, so a batch that happens to hold one
+/// conversation must read like them instead of "1 conversations" -- the
+/// only wording under this prompt is the wording that has to be right.
+///
+/// It takes the capability and the safe count, and nothing else: the
+/// prompt must never render a client, account, target id, argument or any
+/// mail content (T-059), and a signature that cannot receive them keeps
+/// that true by construction.
+fn mcp_confirmation_detail(capability: &str, target_count: u32) -> String {
+    match capability {
+        "send_draft" => "An MCP client asks to queue a draft for sending.".to_owned(),
+        "delete_message" => "An MCP client asks to move a conversation to Trash.".to_owned(),
+        "bulk_delete" => {
+            if target_count == 1 {
+                "An MCP client asks to move 1 conversation to Trash.".to_owned()
+            } else {
+                format!("An MCP client asks to move {target_count} conversations to Trash.")
+            }
+        }
+        "bulk_permanent_delete" => {
+            if target_count == 1 {
+                "An MCP client asks to permanently delete 1 conversation.".to_owned()
+            } else {
+                format!("An MCP client asks to permanently delete {target_count} conversations.")
+            }
+        }
+        "permanent_delete" => "An MCP client asks to permanently delete a conversation.".to_owned(),
+        _ => "An MCP client asks for a protected action.".to_owned(),
+    }
 }
 
 /// T-078 (c): a short, human, non-secret label for a [`SyncEvent::Failed`]
@@ -8777,6 +8974,7 @@ fn more_button(tx: &relm4::Sender<Msg>) -> gtk::MenuButton {
     btn.add_css_class("btn-icon");
     btn.set_icon_name("fm-more-symbolic");
     btn.set_tooltip_text(Some("More"));
+    tooltip_hidden_while_menu_open(&btn);
     btn.update_property(&[gtk::accessible::Property::Label("More actions")]);
     btn.set_always_show_arrow(false);
     let popover = gtk::Popover::new();
@@ -8822,6 +9020,7 @@ fn snooze_button(tx: &relm4::Sender<Msg>) -> gtk::MenuButton {
     btn.add_css_class("btn-icon");
     btn.set_icon_name("fm-snooze-symbolic");
     btn.set_tooltip_text(Some("Snooze"));
+    tooltip_hidden_while_menu_open(&btn);
     btn.update_property(&[gtk::accessible::Property::Label("Snooze")]);
     btn.set_always_show_arrow(false);
 
@@ -9763,6 +9962,65 @@ fn nav_button(sender: &ComponentSender<App>, spec: NavSpec) -> gtk::Widget {
     row.upcast()
 }
 
+/// T-170: is any sidebar row's `⋮` menu open right now? The menu button
+/// is the last child of a `.nav-row`, the way [`paint_nav_box`] knows the
+/// row button is the first.
+fn nav_menu_open(target: &gtk::Box) -> bool {
+    let mut child = target.first_child();
+    while let Some(row) = child {
+        if let Some(menu) = row
+            .last_child()
+            .and_then(|w| w.downcast::<gtk::MenuButton>().ok())
+        {
+            if menu.is_active() {
+                return true;
+            }
+        }
+        child = row.next_sibling();
+    }
+    false
+}
+
+/// T-170: may the sidebar be rebuilt now, and what is left owing if not.
+///
+/// The one rule this holds: a rebuild that would land while a row's menu
+/// is open is not dropped, it is *remembered*. Returning `false` with the
+/// flag set is what makes `Msg::NavMenuClosed` ask for the rebuild the
+/// moment the menu is gone -- dropping it instead would leave the counts
+/// stale until the next sync event, which on a quiet mailbox is minutes.
+fn nav_refill_now(menu_open: bool, deferred: &mut bool) -> bool {
+    if menu_open {
+        *deferred = true;
+        return false;
+    }
+    *deferred = false;
+    true
+}
+
+/// T-170: keep a menu button's tooltip off the screen while its menu is
+/// open. The popover is a child of the button in the widget tree, so GTK
+/// answers a tooltip query from anywhere inside the menu with the
+/// button's own tooltip and pops it up over the open menu -- resting the
+/// pointer on "Mark all as read" grew a second popup on top of it.
+///
+/// Bound to `active` rather than to the popover's `show`/`closed` pair
+/// because `active` is what GTK flips for *both* ways these menus open:
+/// the click on the button and `MenuButton::popup` from a row's secondary
+/// click. The tooltip in force at that moment is what comes back, so a
+/// caller that sets a different tooltip later (see [`bulk_more_button`])
+/// keeps its own wording.
+fn tooltip_hidden_while_menu_open(button: &gtk::MenuButton) {
+    let saved: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    button.connect_active_notify(move |button| {
+        if button.is_active() {
+            *saved.borrow_mut() = button.tooltip_text().map(|text| text.to_string());
+            button.set_has_tooltip(false);
+        } else if let Some(tip) = saved.borrow_mut().take() {
+            button.set_tooltip_text(Some(&tip));
+        }
+    });
+}
+
 /// T-121: mark the open folder on already-built sidebar rows. The first
 /// child of each `.nav-row` is the `nav-item` button `nav_button` packed.
 fn paint_nav_box(target: &gtk::Box, active: &str) {
@@ -9805,9 +10063,20 @@ fn nav_folder_menu(
     menu.set_always_show_arrow(false);
     menu.set_valign(gtk::Align::Center);
     menu.set_tooltip_text(Some(&format!("Folder actions for “{label}”")));
+    tooltip_hidden_while_menu_open(&menu);
     menu.update_property(&[gtk::accessible::Property::Label(&format!(
         "Folder actions: {label}"
     ))]);
+    // T-170: the sidebar recount held back while this menu was open (see
+    // `App::apply_nav`) is asked for again the moment it closes. On
+    // `active` rather than the popover's `closed` so that both ways of
+    // closing report the same way round as both ways of opening.
+    let closed_tx = sender.input_sender().clone();
+    menu.connect_active_notify(move |menu| {
+        if !menu.is_active() {
+            closed_tx.emit(Msg::NavMenuClosed);
+        }
+    });
 
     let popover = gtk::Popover::new();
     popover.add_css_class("nav-more-popover");
@@ -10028,6 +10297,25 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / KIB as f64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn update_check_caption(checking: bool, result: Option<&UpdateCheck>) -> String {
+    if checking {
+        return "Checking GitHub for a new release…".into();
+    }
+    match result {
+        Some(UpdateCheck::Current) => format!(
+            "You’re up to date · Feather Mail {}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        Some(UpdateCheck::Available { version, .. }) => {
+            format!("Feather Mail {version} is available.")
+        }
+        Some(UpdateCheck::Failed) => {
+            "Couldn’t check for updates. Check your connection and try again.".into()
+        }
+        None => "Check for the latest Feather Mail release.".into(),
     }
 }
 
@@ -11101,48 +11389,525 @@ struct SettingsOverlay {
     close: gtk::Button,
 }
 
-fn paint_pull_refresh(bubble: &gtk::Image, state: &PullRefreshState) {
+/// T-172: did this press land on the scrollbar rather than on the list?
+///
+/// Asked of the scrolled window itself: `pick` walks its own children, so
+/// the answer covers the scrollbar's trough and its slider alike, and it
+/// stays right if the theme changes their size.
+fn press_on_scrollbar(scroll: &gtk::ScrolledWindow, x: f64, y: f64) -> bool {
+    scroll
+        .pick(x, y, gtk::PickFlags::DEFAULT)
+        .is_some_and(|widget| {
+            widget.is::<gtk::Scrollbar>()
+                || widget.ancestor(gtk::Scrollbar::static_type()).is_some()
+        })
+}
+
+/// A mapped activity bar owns exactly one frame callback. No idle timer,
+/// strong self-reference, or animation after the sidebar is hidden.
+trait MailProgressExt {
+    fn set_mail_progress(&self, fraction: Option<f64>, reduced: bool);
+}
+
+impl MailProgressExt for gtk::ProgressBar {
+    fn set_mail_progress(&self, fraction: Option<f64>, reduced: bool) {
+        self.set_class_active("static-activity", reduced);
+        self.set_class_active("indeterminate", fraction.is_none());
+        // set_fraction exits GTK activity mode even if the number stays zero.
+        // Never call it during an indeterminate pass just because Relm repaints.
+        if let Some(fraction) = fraction {
+            self.set_fraction(fraction);
+        }
+    }
+}
+
+fn install_progress_pulse(bar: &gtk::ProgressBar) {
+    let tick: Rc<RefCell<Option<gtk::TickCallbackId>>> = Rc::default();
+    let update = {
+        let tick = Rc::clone(&tick);
+        move |bar: &gtk::ProgressBar| {
+            if let Some(id) = tick.borrow_mut().take() {
+                id.remove();
+            }
+            if !bar.is_mapped() || !bar.has_css_class("indeterminate") {
+                return;
+            }
+            bar.pulse();
+            if bar.has_css_class("static-activity") {
+                return;
+            }
+            let previous = Cell::new(0i64);
+            *tick.borrow_mut() = Some(bar.add_tick_callback(move |bar, clock| {
+                if clock.frame_time() - previous.get() >= 100_000 {
+                    previous.set(clock.frame_time());
+                    bar.pulse();
+                }
+                glib::ControlFlow::Continue
+            }));
+        }
+    };
+    bar.connect_map(update.clone());
+    bar.connect_css_classes_notify(update);
+    bar.connect_unmap(move |_| {
+        if let Some(id) = tick.borrow_mut().take() {
+            id.remove();
+        }
+    });
+}
+
+fn install_pull_refresh(
+    scroll: &gtk::ScrolledWindow,
+    list: &gtk::ListView,
+    bubble: &gtk::Image,
+    window: &gtk::ApplicationWindow,
+    adjustment: &gtk::Adjustment,
+    tx: &relm4::Sender<Msg>,
+) {
+    // Pull-to-refresh observes both a pointer drag and upward wheel /
+    // touchpad overscroll at the top of the message column. Both emit
+    // the same `Msg::Refresh` command as Ctrl+R; the controllers only
+    // own the visual threshold, never synchronization itself.
+    let pull_state = Rc::new(RefCell::new(PullRefreshState::default()));
+    // T-173: which spring-back owns the list right now; a fresh drag
+    // bumps it and the running animation lets go.
+    let pull_spring = Rc::new(Cell::new(0u64));
+    let pull_list = list.clone();
+    let pull_drag = gtk::GestureDrag::new();
+    pull_drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let state = Rc::clone(&pull_state);
+        let adjustment = adjustment.clone();
+        let scroll = scroll.downgrade();
+        let spring = Rc::clone(&pull_spring);
+        pull_drag.connect_drag_begin(move |_, x, y| {
+            let Some(scroll) = scroll.upgrade() else {
+                return;
+            };
+            if state.borrow().cooling {
+                return;
+            }
+            // T-173: the finger takes the list over from the spring.
+            spring.set(spring.get().wrapping_add(1));
+            // T-172: `pick` answers with the widget the press actually
+            // landed on, which is how a scrollbar drag is told from a
+            // drag of the list -- both arrive at this controller,
+            // because it captures presses for the whole scrolled
+            // window.
+            let on_scrollbar = press_on_scrollbar(&scroll, x, y);
+            let at_top = adjustment.value() <= 0.5;
+            state
+                .borrow_mut()
+                .begin(pull_drag_arms(at_top, on_scrollbar));
+        });
+    }
+    {
+        let state = Rc::clone(&pull_state);
+        let bubble = bubble.clone();
+        let list = pull_list.clone();
+        pull_drag.connect_drag_update(move |gesture, _, offset_y| {
+            let mut state = state.borrow_mut();
+            state.drag_to(offset_y);
+            if state.active && state.distance > 8.0 {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+            paint_pull_refresh(&bubble, &list, &state);
+        });
+    }
+    {
+        let state = Rc::clone(&pull_state);
+        let bubble = bubble.clone();
+        let window = window.downgrade();
+        let tx = tx.clone();
+        let list = pull_list.clone();
+        let spring = Rc::clone(&pull_spring);
+        pull_drag.connect_drag_end(move |_, _, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            if state.borrow().cooling {
+                return;
+            }
+            // T-173: the cards come home the same way whether the pull
+            // reached the threshold or not -- what the release decides
+            // is whether mail is asked for, not where the list sits.
+            spring_list_back(&list, &window, &spring);
+            if state.borrow_mut().release() {
+                spin_pull_refresh(&bubble, &window, &state, &tx);
+            } else {
+                fade_pull_bubble(&bubble, &window, &spring);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&pull_state);
+        let bubble = bubble.clone();
+        let list = pull_list.clone();
+        let window = window.downgrade();
+        let spring = Rc::clone(&pull_spring);
+        pull_drag.connect_cancel(move |_, _| {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let mut state = state.borrow_mut();
+            if state.cooling {
+                return;
+            }
+            state.begin(false);
+            bubble.set_visible(false);
+            bubble.set_class_active("armed", false);
+            spring_list_back(&list, &window, &spring);
+        });
+    }
+    scroll.add_controller(pull_drag);
+
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let state = Rc::clone(&pull_state);
+        let adjustment = adjustment.clone();
+        let bubble = bubble.clone();
+        let window = window.downgrade();
+        let tx = tx.clone();
+        let list = pull_list.clone();
+        let spring = Rc::clone(&pull_spring);
+        wheel.connect_scroll(move |_, _, dy| {
+            let Some(window) = window.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if state.borrow().cooling {
+                return glib::Propagation::Proceed;
+            }
+            if dy < 0.0 && adjustment.value() <= 0.5 {
+                let amount = (-dy * 28.0).clamp(2.0, 36.0);
+                // T-173: the wheel has no finger to let go, so every
+                // notch cancels the spring that a previous notch left
+                // running and re-takes the list.
+                spring.set(spring.get().wrapping_add(1));
+                let from = (
+                    list.margin_top(),
+                    if bubble.is_visible() {
+                        ((bubble.opacity() - 0.7) / 0.3).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                );
+                let (triggered, generation) = {
+                    let mut state = state.borrow_mut();
+                    state.wheel_up(amount, true);
+                    paint_pull_refresh(&bubble, &list, &state);
+                    let triggered = state.distance >= PULL_REFRESH_THRESHOLD && state.release();
+                    (triggered, state.generation)
+                };
+                {
+                    let list_weak = list.downgrade();
+                    let bubble_weak = bubble.downgrade();
+                    let window_weak = window.downgrade();
+                    let state = Rc::clone(&state);
+                    let spring_end = Rc::clone(&spring);
+                    let tx = tx.clone();
+                    ease_wheel_pull(&list, &bubble, &window, &spring, from, move || {
+                        if !triggered {
+                            return;
+                        }
+                        let (Some(list), Some(bubble), Some(window)) = (
+                            list_weak.upgrade(),
+                            bubble_weak.upgrade(),
+                            window_weak.upgrade(),
+                        ) else {
+                            return;
+                        };
+                        spring_list_back(&list, &window, &spring_end);
+                        spin_pull_refresh(&bubble, &window, &state, &tx);
+                    });
+                }
+                if !triggered {
+                    let state = Rc::clone(&state);
+                    let bubble = bubble.clone();
+                    let list = list.clone();
+                    let window = window.downgrade();
+                    let spring = Rc::clone(&spring);
+                    glib::timeout_add_local_once(Duration::from_millis(480), move || {
+                        let Some(window) = window.upgrade() else {
+                            return;
+                        };
+                        let mut state = state.borrow_mut();
+                        if state.generation == generation && !state.cooling {
+                            state.active = false;
+                            state.distance = 0.0;
+                            spring_list_back(&list, &window, &spring);
+                            fade_pull_bubble(&bubble, &window, &spring);
+                        }
+                    });
+                }
+            } else if dy > 0.0 {
+                let mut state = state.borrow_mut();
+                if !state.cooling {
+                    state.active = false;
+                    state.distance = 0.0;
+                    bubble.set_visible(false);
+                    bubble.set_class_active("armed", false);
+                    spring_list_back(&list, &window, &spring);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    scroll.add_controller(wheel);
+}
+
+/// Smooth the discrete wheel impulse while pointer drags continue to track directly.
+fn ease_wheel_pull(
+    list: &gtk::ListView,
+    bubble: &gtk::Image,
+    window: &gtk::ApplicationWindow,
+    spring: &Rc<Cell<u64>>,
+    from: (i32, f64),
+    done: impl Fn() + 'static,
+) {
+    if window.has_css_class("reduce-motion") {
+        done();
+        return;
+    }
+    let target = (
+        list.margin_top(),
+        ((bubble.opacity() - 0.7) / 0.3).clamp(0.0, 1.0),
+    );
+    paint_wheel_frame(list, bubble, from.0, from.1);
+    let generation = spring.get();
+    let spring = Rc::clone(spring);
+    let bubble = bubble.downgrade();
+    let window = window.downgrade();
+    let started = Cell::new(None);
+    list.add_tick_callback(move |list, clock| {
+        if spring.get() != generation {
+            return glib::ControlFlow::Break;
+        }
+        let Some(window) = window.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if window.has_css_class("reduce-motion") {
+            list.set_margin_top(0);
+            done();
+            return glib::ControlFlow::Break;
+        }
+        let origin = started.get().unwrap_or_else(|| {
+            started.set(Some(clock.frame_time()));
+            clock.frame_time()
+        });
+        let progress = ((clock.frame_time() - origin) as f64 / 120_000.0).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let offset = (f64::from(from.0) + f64::from(target.0 - from.0) * eased).round() as i32;
+        if let Some(bubble) = bubble.upgrade() {
+            paint_wheel_frame(list, &bubble, offset, from.1 + (target.1 - from.1) * eased);
+        }
+        if progress >= 1.0 {
+            done();
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+fn paint_wheel_frame(list: &gtk::ListView, bubble: &gtk::Image, offset: i32, progress: f64) {
+    list.set_margin_top(offset);
+    bubble.set_margin_top(((offset - REFRESH_BUBBLE_PX) / 2).max(2));
+    bubble.set_icon_name(Some(&refresh_pull_icon(progress, refresh_frames_dark())));
+    bubble.set_opacity(0.7 + progress * 0.3);
+}
+
+fn fade_pull_bubble(bubble: &gtk::Image, window: &gtk::ApplicationWindow, spring: &Rc<Cell<u64>>) {
+    bubble.set_class_active("armed", false);
+    if window.has_css_class("reduce-motion") {
+        bubble.set_visible(false);
+        return;
+    }
+    let generation = spring.get();
+    let spring = Rc::clone(spring);
+    let opacity = bubble.opacity();
+    let started = Cell::new(None);
+    bubble.add_tick_callback(move |bubble, clock| {
+        if spring.get() != generation {
+            return glib::ControlFlow::Break;
+        }
+        let origin = started.get().unwrap_or_else(|| {
+            started.set(Some(clock.frame_time()));
+            clock.frame_time()
+        });
+        let progress = ((clock.frame_time() - origin) as f64 / 160_000.0).clamp(0.0, 1.0);
+        bubble.set_opacity(opacity * (1.0 - progress));
+        if progress >= 1.0 {
+            bubble.set_visible(false);
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+fn paint_pull_refresh(bubble: &gtk::Image, list: &gtk::ListView, state: &PullRefreshState) {
+    // A second gesture must not overwrite the animation that owns the bubble.
+    if state.cooling {
+        return;
+    }
+    // T-173: the cards go down with the pull, not just the bubble. The
+    // list is moved by its own top margin rather than by the scroll
+    // position: the pull only arms at the very top, where there is
+    // nothing left to scroll to, so the offset has to come from
+    // somewhere outside the adjustment.
+    let offset = pull_list_offset(if state.active { state.distance } else { 0.0 });
+    let reduced = list
+        .root()
+        .is_some_and(|root| root.has_css_class("reduce-motion"));
+    list.set_margin_top(if reduced { 0 } else { offset });
     let visible = state.active && state.distance > 2.0;
     bubble.set_visible(visible);
     if !visible {
         return;
     }
     let progress = (state.distance / PULL_REFRESH_THRESHOLD).clamp(0.0, 1.0);
-    bubble.set_margin_top((6.0 + progress * 54.0) as i32);
-    bubble.set_pixel_size((22.0 + progress * 10.0) as i32);
-    bubble.set_opacity(0.45 + progress * 0.55);
+    // T-173: the bubble rides in the gap the cards opened rather than
+    // travelling down a distance of its own -- two things sliding past
+    // each other at different speeds read as two unrelated animations.
+    bubble.set_margin_top(((offset - REFRESH_BUBBLE_PX) / 2).max(2));
+    // T-172: the bubble grows in its own frames, so the widget keeps one
+    // size -- scaling the image as well would grow it twice over and blur
+    // the glass at every size in between.
+    bubble.set_icon_name(Some(&refresh_pull_icon(progress, refresh_frames_dark())));
+    // T-172: the frames carry their own fade-in (the bubble is barely
+    // there at the first millimetre of the pull), so the widget only adds
+    // a gentle ramp on top -- two full fades multiplied made the first
+    // frames invisible.
+    bubble.set_opacity(0.7 + progress * 0.3);
     bubble.set_class_active("armed", state.distance >= PULL_REFRESH_THRESHOLD);
 }
 
-fn burst_pull_refresh(
+/// T-173: the pull is over -- let the cards spring back to their place.
+///
+/// `spring` is the generation of the animation that owns the list right
+/// now. A new drag bumps it, and a spring that finds its own number gone
+/// stops without touching the margin: the finger is holding the list
+/// again, and the old animation is no longer the one saying where it is.
+fn spring_list_back(list: &gtk::ListView, window: &gtk::ApplicationWindow, spring: &Rc<Cell<u64>>) {
+    let generation = spring.get().wrapping_add(1);
+    spring.set(generation);
+    let start = f64::from(list.margin_top());
+    // Reduce-motion gets the same end state, just without the frames.
+    if start <= 0.0 || window.has_css_class("reduce-motion") {
+        list.set_margin_top(0);
+        return;
+    }
+    let window = window.downgrade();
+    let spring = Rc::clone(spring);
+    let started = Cell::new(None);
+    list.add_tick_callback(move |list, clock| {
+        if spring.get() != generation {
+            return glib::ControlFlow::Break;
+        }
+        let Some(window) = window.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if window.has_css_class("reduce-motion") {
+            list.set_margin_top(0);
+            return glib::ControlFlow::Break;
+        }
+        let origin = started.get().unwrap_or_else(|| {
+            started.set(Some(clock.frame_time()));
+            clock.frame_time()
+        });
+        let elapsed_ms = (clock.frame_time() - origin) as f64 / 1000.0;
+        match pull_spring_at(start, elapsed_ms) {
+            Some(offset) => {
+                list.set_margin_top(offset);
+                glib::ControlFlow::Continue
+            }
+            None => {
+                list.set_margin_top(0);
+                glib::ControlFlow::Break
+            }
+        }
+    });
+}
+
+/// T-176: acknowledge the refresh with a short burst and fade. The sidebar
+/// owns network progress; server latency never extends the feather's lifetime.
+fn spin_pull_refresh(
     bubble: &gtk::Image,
     window: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PullRefreshState>>,
     tx: &relm4::Sender<Msg>,
 ) {
-    bubble.set_icon_name(Some("fm-refresh-burst-symbolic"));
+    let dark = refresh_frames_dark();
     bubble.set_class_active("armed", false);
-    bubble.set_class_active("burst", true);
+    bubble.set_class_active("spinning", true);
     bubble.set_visible(true);
     bubble.set_opacity(1.0);
-    bubble.set_pixel_size(38);
-    tx.emit(Msg::Refresh);
+    if let Some(icon) = refresh_frame_icon(0, None, dark) {
+        bubble.set_icon_name(Some(&icon));
+    }
+    // T-172: the request goes out two frames in, not on this line. Asking
+    // for mail rebuilds the list on this same thread, and the first
+    // frames of the burst -- the swell, the one part that says "popped"
+    // rather than "vanished" -- are the ones that would be sitting behind
+    // that work. 66 ms of extra latency on a manual refresh nobody can
+    // feel; a pop nobody sees is what the owner reported.
+    {
+        let tx = tx.clone();
+        glib::timeout_add_local_once(Duration::from_millis(REFRESH_FRAME_MS * 2), move || {
+            tx.emit(Msg::Refresh);
+        });
+    }
 
-    let bubble = bubble.clone();
-    let state = Rc::clone(state);
-    let delay = if window.has_css_class("reduce-motion") {
-        Duration::from_millis(1)
-    } else {
-        Duration::from_millis(360)
+    let rest = {
+        let bubble = bubble.downgrade();
+        let state = Rc::clone(state);
+        move || {
+            state.borrow_mut().cooling = false;
+            let Some(bubble) = bubble.upgrade() else {
+                return;
+            };
+            bubble.set_visible(false);
+            bubble.set_class_active("spinning", false);
+            bubble.set_icon_name(Some(&refresh_pull_icon(0.0, refresh_frames_dark())));
+            bubble.set_margin_top(0);
+            bubble.set_opacity(1.0);
+        }
     };
-    glib::timeout_add_local_once(delay, move || {
-        bubble.set_visible(false);
-        bubble.set_class_active("burst", false);
-        bubble.set_icon_name(Some("fm-refresh-bubble-symbolic"));
-        bubble.set_pixel_size(28);
-        bubble.set_margin_top(0);
-        bubble.set_opacity(1.0);
-        state.borrow_mut().cooling = false;
+
+    // Reduce-motion asked for no animation, and that is the whole of it:
+    // the mail is still requested, the toast still says so, and the
+    // bubble simply never appears in frames it did not ask to see.
+    if window.has_css_class("reduce-motion") {
+        glib::timeout_add_local_once(Duration::from_millis(1), rest);
+        return;
+    }
+
+    let bubble = bubble.downgrade();
+    let window = window.downgrade();
+    let started = Instant::now();
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let (Some(bubble), Some(window)) = (bubble.upgrade(), window.upgrade()) else {
+            rest();
+            return glib::ControlFlow::Break;
+        };
+        if !bubble.is_mapped() || window.has_css_class("reduce-motion") {
+            rest();
+            return glib::ControlFlow::Break;
+        }
+        let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let Some(opacity) = refresh_feedback_opacity(elapsed) else {
+            rest();
+            return glib::ControlFlow::Break;
+        };
+        bubble.set_opacity(opacity);
+        if let Some(icon) = refresh_frame_icon(
+            (elapsed / REFRESH_FRAME_MS) as usize,
+            None,
+            refresh_frames_dark(),
+        ) {
+            bubble.set_icon_name(Some(&icon));
+        }
+        glib::ControlFlow::Continue
     });
 }
 
@@ -12186,17 +12951,12 @@ impl SimpleComponent for App {
                                     set_ellipsize: gtk::pango::EllipsizeMode::End,
                                     set_single_line_mode: true,
                                 },
+                                #[name(sync_progress_bar)]
                                 gtk::ProgressBar {
                                     add_css_class: "sync-progress-bar",
-                                    // A pass with no backfill window has
-                                    // no honest fraction, so the line
-                                    // says it is working and the bar
-                                    // stays away rather than sitting at
-                                    // a made-up zero.
+                                    set_pulse_step: 0.08,
                                     #[watch]
-                                    set_visible: model.sync_progress_fraction().is_some(),
-                                    #[watch]
-                                    set_fraction: model.sync_progress_fraction().unwrap_or(0.0),
+                                    set_mail_progress: (model.sync_progress_fraction(), model.prefs.reduce_motion),
                                 },
                             },
 
@@ -12685,8 +13445,11 @@ impl SimpleComponent for App {
 
                                             add_overlay = &gtk::Image {
                                                 add_css_class: "pull-refresh-bubble",
-                                                set_icon_name: Some("fm-refresh-bubble-symbolic"),
-                                                set_pixel_size: 28,
+                                                // T-172: frame one of the
+                                                // feather; the pull picks
+                                                // the rest.
+                                                set_icon_name: Some("fm-refresh-pull-1-light"),
+                                                set_pixel_size: REFRESH_BUBBLE_PX,
                                                 set_halign: gtk::Align::Center,
                                                 set_valign: gtk::Align::Start,
                                                 set_can_target: false,
@@ -13520,6 +14283,7 @@ impl SimpleComponent for App {
             folders_cache,
             threads_gen: 0,
             nav_gen: 0,
+            nav_refill_deferred: false,
             focus_gen: 0,
             focus_opened: false,
             first_paint_tail: None,
@@ -13609,6 +14373,8 @@ impl SimpleComponent for App {
             mcp_sync_request_poll_inflight: false,
             mcp_confirmation_showing: None,
             available_update: None,
+            update_check_in_flight: false,
+            last_update_check: None,
             folder,
             selected: String::new(),
             bulk_selection: SelectionState::default(),
@@ -13889,91 +14655,15 @@ impl SimpleComponent for App {
                 }
             });
         }
-        // Pull-to-refresh observes both a pointer drag and upward wheel /
-        // touchpad overscroll at the top of the message column. Both emit
-        // the same `Msg::Refresh` command as Ctrl+R; the controllers only
-        // own the visual threshold, never synchronization itself.
-        let pull_state = Rc::new(RefCell::new(PullRefreshState::default()));
-        let pull_drag = gtk::GestureDrag::new();
-        pull_drag.set_propagation_phase(gtk::PropagationPhase::Capture);
-        {
-            let state = Rc::clone(&pull_state);
-            let adjustment = model.list_vadj.clone();
-            pull_drag.connect_drag_begin(move |_, _, _| {
-                state.borrow_mut().begin(adjustment.value() <= 0.5);
-            });
-        }
-        {
-            let state = Rc::clone(&pull_state);
-            let bubble = pull_refresh_bubble.clone();
-            pull_drag.connect_drag_update(move |_, _, offset_y| {
-                let mut state = state.borrow_mut();
-                state.drag_to(offset_y);
-                paint_pull_refresh(&bubble, &state);
-            });
-        }
-        {
-            let state = Rc::clone(&pull_state);
-            let bubble = pull_refresh_bubble.clone();
-            let window = model.window.clone();
-            let tx = sender.input_sender().clone();
-            pull_drag.connect_drag_end(move |_, _, _| {
-                if state.borrow_mut().release() {
-                    burst_pull_refresh(&bubble, &window, &state, &tx);
-                } else {
-                    bubble.set_visible(false);
-                    bubble.set_class_active("armed", false);
-                }
-            });
-        }
-        widgets.message_scroll.add_controller(pull_drag);
-
-        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
-        {
-            let state = Rc::clone(&pull_state);
-            let adjustment = model.list_vadj.clone();
-            let bubble = pull_refresh_bubble.clone();
-            let window = model.window.clone();
-            let tx = sender.input_sender().clone();
-            wheel.connect_scroll(move |_, _, dy| {
-                if dy < 0.0 && adjustment.value() <= 0.5 {
-                    let amount = (-dy * 28.0).clamp(2.0, 36.0);
-                    let (triggered, generation) = {
-                        let mut state = state.borrow_mut();
-                        state.wheel_up(amount, true);
-                        paint_pull_refresh(&bubble, &state);
-                        let triggered = state.distance >= PULL_REFRESH_THRESHOLD && state.release();
-                        (triggered, state.generation)
-                    };
-                    if triggered {
-                        burst_pull_refresh(&bubble, &window, &state, &tx);
-                    } else {
-                        let state = Rc::clone(&state);
-                        let bubble = bubble.clone();
-                        glib::timeout_add_local_once(Duration::from_millis(480), move || {
-                            let mut state = state.borrow_mut();
-                            if state.generation == generation && !state.cooling {
-                                state.active = false;
-                                state.distance = 0.0;
-                                bubble.set_visible(false);
-                                bubble.set_class_active("armed", false);
-                            }
-                        });
-                    }
-                } else if dy > 0.0 {
-                    let mut state = state.borrow_mut();
-                    if !state.cooling {
-                        state.active = false;
-                        state.distance = 0.0;
-                        bubble.set_visible(false);
-                        bubble.set_class_active("armed", false);
-                    }
-                }
-                glib::Propagation::Proceed
-            });
-        }
-        widgets.message_scroll.add_controller(wheel);
+        install_pull_refresh(
+            &widgets.message_scroll,
+            &model.list.view,
+            &pull_refresh_bubble,
+            &model.window,
+            &model.list_vadj,
+            sender.input_sender(),
+        );
+        install_progress_pulse(&widgets.sync_progress_bar);
         // T-068: opt-in frame timings for the native scroll benchmark. Read
         // once here, so a session that did not ask for them connects nothing.
         // Installed only after `list_vadj` is bound to the real
@@ -15185,7 +15875,15 @@ impl SimpleComponent for App {
                 if self.prefs.notify_sound {
                     self.play_sound("update.mp3", include_bytes!("../../../sounds/update.mp3"));
                 }
-                self.reload_list(&sender);
+                // T-172: asking for mail is not asking to be moved. The
+                // owner pulled the list, watched the refresh land and the
+                // list jump back to the top -- `reload_list` empties the
+                // model, and the reader's place goes with it. This is the
+                // same refresh the coalesced sync repaint uses (T-105),
+                // which keeps the offset and only replaces rows that
+                // actually changed; it falls back to `reload_list` by
+                // itself when there is no list to keep a place in.
+                self.refresh_list_keeping_place(&sender);
                 self.show_toast("Sync requested", &sender);
             }
             Msg::Open if inbox => {
@@ -15537,6 +16235,14 @@ impl SimpleComponent for App {
                         // `Msg::NavLoaded`.
                         self.reload_messages(&sender);
                     }
+                }
+            }
+            // T-170: the `⋮` menu that was holding the sidebar still is
+            // gone; if a recount arrived meanwhile, ask for it now. Nothing
+            // to do when none did -- the rows on screen are current.
+            Msg::NavMenuClosed => {
+                if self.nav_refill_deferred {
+                    self.refill_nav(&sender);
                 }
             }
             // T-125: the mailbox the click asked for is now known in full.
@@ -16868,14 +17574,27 @@ impl SimpleComponent for App {
                 }
             }
             Msg::CheckUpdates => {
-                spawn_update_check(sender.input_sender().clone(), true);
-                self.show_toast("Checking for updates…", &sender);
+                if !self.update_check_in_flight {
+                    self.update_check_in_flight = true;
+                    spawn_update_check(sender.input_sender().clone(), true);
+                    if self.screen == Screen::Settings && self.settings_page == SettingsPage::About
+                    {
+                        self.refill_settings(&sender);
+                    }
+                }
             }
             Msg::UpdateChecked {
                 result: update,
                 manual,
             } => {
-                let previous = self.available_update.clone();
+                // An older automatic response must not overwrite a manual check.
+                if !manual && (self.update_check_in_flight || self.last_update_check.is_some()) {
+                    return;
+                }
+                if manual {
+                    self.update_check_in_flight = false;
+                }
+                self.last_update_check = Some(update.clone());
                 match &update {
                     UpdateCheck::Available { version, url } => {
                         self.available_update = Some((version.clone(), url.clone()));
@@ -16897,11 +17616,7 @@ impl SimpleComponent for App {
                     }
                     UpdateCheck::Failed => {}
                 }
-                let changed = previous != self.available_update;
-                if changed
-                    && self.screen == Screen::Settings
-                    && self.settings_page == SettingsPage::About
-                {
+                if self.screen == Screen::Settings && self.settings_page == SettingsPage::About {
                     self.refill_settings(&sender);
                 }
             }
@@ -17645,12 +18360,11 @@ mod tests {
             "McpConfirmationChoice::AllowOnce",
             "McpConfirmationChoice::AlwaysAllow",
             "McpConfirmationChoice::Deny",
-            "bulk_delete",
-            "bulk_permanent_delete",
-            "request.target_count",
-            "permanent_delete",
-            "permanently delete {} conversations",
-            "permanently delete a conversation",
+            // T-169: the sentence itself now lives in
+            // `mcp_confirmation_detail`, which the two tests below assert as
+            // text. What stays asserted here is that the prompt reads it from
+            // there and hands it only the capability and the safe count.
+            "mcp_confirmation_detail(&request.capability, request.target_count)",
         ] {
             assert!(
                 prompt.contains(required),
@@ -17662,6 +18376,55 @@ mod tests {
                 && !prompt.contains("request.account_id")
                 && !prompt.contains("request.client_id"),
             "the prompt must not render opaque client/target/account data or mail content"
+        );
+    }
+
+    /// T-169. A batch of one is still a batch, and it reached the owner as
+    /// "move 1 conversations to Trash" on the live run that found this.
+    #[test]
+    fn a_single_conversation_batch_reads_as_one_conversation() {
+        assert_eq!(
+            mcp_confirmation_detail("bulk_delete", 1),
+            "An MCP client asks to move 1 conversation to Trash."
+        );
+        assert_eq!(
+            mcp_confirmation_detail("bulk_permanent_delete", 1),
+            "An MCP client asks to permanently delete 1 conversation."
+        );
+    }
+
+    /// The fix must not cost the plural: every other count keeps the wording
+    /// the dialog already had, and the two single-object capabilities are
+    /// untouched by it.
+    #[test]
+    fn a_multi_conversation_batch_keeps_the_plural_wording() {
+        assert_eq!(
+            mcp_confirmation_detail("bulk_delete", 25),
+            "An MCP client asks to move 25 conversations to Trash."
+        );
+        assert_eq!(
+            mcp_confirmation_detail("bulk_delete", 0),
+            "An MCP client asks to move 0 conversations to Trash."
+        );
+        assert_eq!(
+            mcp_confirmation_detail("bulk_permanent_delete", 2),
+            "An MCP client asks to permanently delete 2 conversations."
+        );
+        assert_eq!(
+            mcp_confirmation_detail("delete_message", 1),
+            "An MCP client asks to move a conversation to Trash."
+        );
+        assert_eq!(
+            mcp_confirmation_detail("permanent_delete", 1),
+            "An MCP client asks to permanently delete a conversation."
+        );
+        assert_eq!(
+            mcp_confirmation_detail("send_draft", 1),
+            "An MCP client asks to queue a draft for sending."
+        );
+        assert_eq!(
+            mcp_confirmation_detail("something_new", 3),
+            "An MCP client asks for a protected action."
         );
     }
 
@@ -22372,6 +23135,112 @@ mod tests {
         );
     }
 
+    /// T-170: the owner opened a folder's `⋮` menu and watched it shut by
+    /// itself. It was a sync recount landing on `apply_nav`, which calls
+    /// `refill` -- and `refill` removes every row, the open menu with it.
+    /// Reproduced in a four-row GTK 4.20 stand-in: rebuilding the rows
+    /// while the menu was up made the menu vanish with no `closed` signal
+    /// at all, and left the pointer on a freshly built row of a different
+    /// folder.
+    ///
+    /// So a recount that arrives mid-menu is held, not applied -- and held
+    /// rather than dropped, because the counts would otherwise stay stale
+    /// until the next sync event.
+    #[test]
+    fn a_recount_arriving_while_a_folder_menu_is_open_waits_for_it_to_close() {
+        let mut deferred = false;
+        assert!(
+            !nav_refill_now(true, &mut deferred),
+            "the sidebar must not be rebuilt under an open menu"
+        );
+        assert!(deferred, "and the rebuild it skipped must be remembered");
+
+        // A second and a third recount while the menu is still open owe
+        // exactly the same single rebuild.
+        assert!(!nav_refill_now(true, &mut deferred));
+        assert!(!nav_refill_now(true, &mut deferred));
+        assert!(deferred);
+
+        assert!(
+            nav_refill_now(false, &mut deferred),
+            "with the menu closed the rebuild goes through"
+        );
+        assert!(
+            !deferred,
+            "and nothing is owed once it has: `Msg::NavMenuClosed` must              not rebuild the sidebar a second time for the same recount"
+        );
+    }
+
+    /// T-170: the other half -- a rebuild with no menu open is not
+    /// something to remember. Without this, the first sync of the session
+    /// would leave `nav_refill_deferred` set for ever and every menu close
+    /// would ask Core for a folder list nobody was waiting for.
+    #[test]
+    fn a_rebuild_that_happened_leaves_nothing_owing() {
+        let mut deferred = false;
+        assert!(nav_refill_now(false, &mut deferred));
+        assert!(!deferred);
+    }
+
+    /// T-170: and the wiring, which no pure function can hold: `apply_nav`
+    /// has to ask before it refills, the row menu has to report its close,
+    /// and the handler has to spend the debt rather than refill blindly.
+    #[test]
+    fn the_sidebar_asks_before_it_refills_and_the_menu_reports_its_close() {
+        let src = include_str!("shell.rs");
+        let apply = extract_brace_body(
+            src,
+            concat!(
+                "fn apply_nav(
+        &mut self,
+        folders: Vec<FolderSummary>,
+",
+                "        chip_folders: Vec<FolderSummary>,
+",
+                "        sender: &ComponentSender<Self>,
+    ) {"
+            ),
+        );
+        let (before_refill, _) = apply
+            .split_once("refill(&self.system_nav")
+            .expect("apply_nav must still be what rebuilds the sidebar");
+        assert!(
+            before_refill.contains("nav_menu_open(&self.system_nav)")
+                && before_refill.contains("nav_menu_open(&self.custom_nav)")
+                && before_refill.contains("nav_refill_now(menu_open, &mut self.nav_refill_deferred)")
+                && before_refill.contains("return;"),
+            "the guard must come before the rows are thrown away, or the              menu is already gone by the time anyone asks"
+        );
+
+        let menu = extract_brace_body(
+            src,
+            concat!(
+                "fn nav_folder_menu(
+    sender: &ComponentSender<App>,
+    id: &str,
+",
+                "    label: &str,
+    custom: bool,
+    unread: u32,
+) -> gtk::MenuButton {"
+            ),
+        );
+        assert!(
+            menu.contains("tooltip_hidden_while_menu_open(&menu)"),
+            "the button's own tooltip must not be answerable from inside              its open menu"
+        );
+        assert!(
+            menu.contains("if !menu.is_active()") && menu.contains("Msg::NavMenuClosed"),
+            "a held recount is only released by the menu saying it closed"
+        );
+
+        let closed = extract_brace_body(src, "Msg::NavMenuClosed => {");
+        assert!(
+            closed.contains("if self.nav_refill_deferred") && closed.contains("self.refill_nav("),
+            "closing a menu must ask Core for the folder list only when a              recount was actually held"
+        );
+    }
+
     /// T-105: the refresh replaces the model only when Core's answer differs
     /// from what is on screen. Without that comparison every sync pass would
     /// clear and refill a list nobody's mail had changed -- and every one of
@@ -24432,6 +25301,29 @@ mod tests {
     }
 
     #[test]
+    fn update_feedback_is_visible_for_checking_current_available_and_failure() {
+        assert!(update_check_caption(true, Some(&UpdateCheck::Current)).starts_with("Checking"));
+        assert!(update_check_caption(false, Some(&UpdateCheck::Current)).contains("up to date"));
+        assert!(update_check_caption(false, Some(&UpdateCheck::Failed)).contains("try again"));
+        assert!(update_check_caption(
+            false,
+            Some(&UpdateCheck::Available {
+                version: "v99.0.0".into(),
+                url: "https://github.com/prodocik/feathermail/releases".into(),
+            })
+        )
+        .contains("v99.0.0"));
+        for page in SettingsPage::ALL {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/icons")
+                .join(format!("{}.svg", page.icon()));
+            assert!(path.exists(), "missing icon for {}", page.label());
+            assert!(include_str!("../assets/icons/fm-icons.gresource.xml")
+                .contains(&format!("{}.svg", page.icon())));
+        }
+    }
+
+    #[test]
     fn update_check_distinguishes_available_current_and_invalid_replies() {
         let json = r#"{"tag_name":"v0.1.0","html_url":"https://github.com/prodocik/feathermail/releases/tag/v0.1.0"}"#;
         assert!(matches!(
@@ -24451,6 +25343,317 @@ mod tests {
     }
 
     #[test]
+    fn spring_duration_is_independent_of_frame_delivery() {
+        assert_eq!(pull_spring_at(66.0, 0.0), Some(66));
+        assert_eq!(pull_spring_at(66.0, 416.0), None);
+        assert_eq!(pull_spring_at(66.0, 1200.0), None);
+        for hz in [60.0, 120.0, 144.0] {
+            let samples = (0..).map(|frame| pull_spring_at(66.0, frame as f64 * 1000.0 / hz));
+            assert!(samples.take(62).any(|offset| offset.is_none()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated XDG_DATA_HOME and a display"]
+    fn native_settings_feedback_and_motion_preference() {
+        use relm4::ComponentController;
+        let fixture =
+            std::env::var("FEATHERMAIL_NATIVE_FIXTURE_DATA").expect("isolated fixture path");
+        assert_eq!(glib::user_data_dir(), PathBuf::from(&fixture));
+        gtk::init().unwrap();
+        crate::register_icon_resources();
+        relm4::main_application()
+            .register(None::<&gtk::gio::Cancellable>)
+            .unwrap();
+        let controller = App::builder().launch(None).detach();
+        controller.widget().present();
+        let context = glib::MainContext::default();
+        let pump = |ms| {
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+            let mut result = vec![root.clone()];
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                result.extend(descendants(&widget));
+                child = widget.next_sibling();
+            }
+            result
+        }
+        pump(200);
+        controller.emit(Msg::OpenSettings);
+        pump(150);
+        // Exercise the actual preference control, not a direct database change.
+        let switch = descendants(controller.model().settings_pane.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Switch>().ok())
+            .next()
+            .unwrap();
+        assert!(!controller.model().prefs.reduce_motion);
+        switch.set_active(true);
+        pump(200);
+        assert!(controller.model().prefs.reduce_motion);
+        let switch = descendants(controller.model().settings_pane.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Switch>().ok())
+            .next()
+            .unwrap();
+        switch.set_active(false);
+        pump(200);
+        assert!(!controller.model().prefs.reduce_motion);
+        assert!(!controller.widget().has_css_class("reduce-motion"));
+        controller.emit(Msg::SetSettingsPage(SettingsPage::About));
+        pump(150);
+        let check = descendants(controller.model().settings_pane.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Check for updates"))
+            .unwrap();
+        check.emit_clicked();
+        // Drain the queued click without waiting for the network response.
+        context.iteration(false);
+        assert!(controller.model().update_check_in_flight);
+        let check = descendants(controller.model().settings_pane.upcast_ref())
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Checking…"))
+            .unwrap();
+        assert!(!check.is_sensitive());
+        for _ in 0..65 {
+            if !controller.model().update_check_in_flight {
+                break;
+            }
+            pump(100);
+        }
+        assert!(
+            !controller.model().update_check_in_flight,
+            "bounded request must finish"
+        );
+        assert!(controller.model().last_update_check.is_some());
+        let status = descendants(controller.model().settings_pane.upcast_ref())
+            .into_iter()
+            .find(|w| w.has_css_class("update-check-status"))
+            .unwrap();
+        assert!(
+            status.is_mapped(),
+            "result must be on the visible Settings surface"
+        );
+        assert!(!status
+            .downcast_ref::<gtk::Label>()
+            .unwrap()
+            .text()
+            .is_empty());
+        if let Ok(dir) = std::env::var("FEATHERMAIL_SETTINGS_SNAPSHOTS") {
+            for (name, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+                App::load_css(theme);
+                pump(160);
+                let paintable = gtk::WidgetPaintable::new(Some(controller.widget()));
+                let snapshot = gtk::Snapshot::new();
+                paintable.snapshot(
+                    &snapshot,
+                    f64::from(controller.widget().width()),
+                    f64::from(controller.widget().height()),
+                );
+                let node = snapshot.to_node().unwrap();
+                controller
+                    .widget()
+                    .renderer()
+                    .unwrap()
+                    .render_texture(&node, None)
+                    .save_to_png(Path::new(&dir).join(format!("settings-about-{name}.png")))
+                    .unwrap();
+            }
+        }
+        controller.widget().destroy();
+    }
+
+    /// Run separately: GTK must be initialized on this test's sole thread.
+    #[test]
+    #[ignore = "requires a display; run with --ignored --test-threads=1"]
+    fn native_motion_repeated_gestures_and_widget_lifetimes() {
+        gtk::init().expect("GTK display");
+        crate::register_icon_resources();
+        App::load_css(Theme::Light);
+        let context = glib::MainContext::default();
+        let pump = |millis| {
+            let until = std::time::Instant::now() + Duration::from_millis(millis);
+            while std::time::Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for iteration in 0..24 {
+            let window = gtk::ApplicationWindow::builder().build();
+            window.add_css_class("fm-shell");
+            window.set_default_size(480, 320);
+            let list =
+                gtk::ListView::new(None::<gtk::NoSelection>, None::<gtk::SignalListItemFactory>);
+            let scroll = gtk::ScrolledWindow::new();
+            scroll.set_child(Some(&list));
+            let bubble = gtk::Image::new();
+            bubble.set_pixel_size(REFRESH_BUBBLE_PX);
+            bubble.set_halign(gtk::Align::Center);
+            bubble.set_valign(gtk::Align::Start);
+            bubble.set_visible(false);
+            scroll.set_min_content_height(200);
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&scroll));
+            overlay.add_overlay(&bubble);
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            column.append(&overlay);
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("sync-progress-bar");
+            bar.set_margin_start(20);
+            bar.set_margin_end(20);
+            bar.set_mail_progress(None, false);
+            install_progress_pulse(&bar);
+            column.append(&bar);
+            window.set_child(Some(&column));
+            let (tx, _rx) = relm4::channel();
+            install_pull_refresh(&scroll, &list, &bubble, &window, &scroll.vadjustment(), &tx);
+            window.present();
+            pump(25);
+            let controllers = scroll.observe_controllers();
+            let wheel = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i))
+                .find_map(|item| item.downcast::<gtk::EventControllerScroll>().ok())
+                .unwrap();
+            let drag = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i))
+                .find_map(|item| item.downcast::<gtk::GestureDrag>().ok())
+                .unwrap();
+            drag.emit_by_name::<()>("drag-begin", &[&0.0f64, &0.0f64]);
+            drag.emit_by_name::<()>("drag-update", &[&0.0f64, &64.0f64]);
+            assert!(list.margin_top() > 0);
+            window.add_css_class("reduce-motion");
+            drag.emit_by_name::<()>("cancel", &[&None::<gtk::gdk::EventSequence>]);
+            assert_eq!(list.margin_top(), 0, "cancelled gesture restores the list");
+            assert!(!bubble.is_visible());
+            window.remove_css_class("reduce-motion");
+            wheel.emit_by_name::<bool>("scroll", &[&0.0f64, &-1.0f64]);
+            assert_eq!(
+                list.margin_top(),
+                0,
+                "a wheel notch does not jump to its target"
+            );
+            assert_eq!(
+                bubble.icon_name().as_deref(),
+                Some("fm-refresh-pull-1-light")
+            );
+            pump(65);
+            let halfway = list.margin_top();
+            assert!(
+                halfway > 0 && halfway < pull_list_offset(28.0),
+                "wheel traverses intermediate positions: {halfway}"
+            );
+            pump(95);
+            for _ in 0..3 {
+                wheel.emit_by_name::<bool>("scroll", &[&0.0f64, &-1.0f64]);
+            }
+            pump(180);
+            assert!(bubble.is_visible());
+            assert!(bubble.has_css_class("spinning"));
+            pump(230);
+            assert!(
+                bubble.is_visible(),
+                "the burst must stay visible after release"
+            );
+            assert!(bubble.icon_name().unwrap().contains("burst"));
+            if iteration == 0 {
+                if let Ok(path) = std::env::var("FEATHERMAIL_MOTION_TEST_SNAPSHOT") {
+                    let paintable = gtk::WidgetPaintable::new(Some(&window));
+                    let snapshot = gtk::Snapshot::new();
+                    paintable.snapshot(
+                        &snapshot,
+                        f64::from(window.width()),
+                        f64::from(window.height()),
+                    );
+                    let node = snapshot.to_node().expect("mapped window snapshot");
+                    window
+                        .renderer()
+                        .unwrap()
+                        .render_texture(&node, None)
+                        .save_to_png(path)
+                        .unwrap();
+                }
+            }
+            wheel.emit_by_name::<bool>("scroll", &[&0.0f64, &-1.0f64]);
+            drag.emit_by_name::<()>("drag-begin", &[&0.0f64, &0.0f64]);
+            drag.emit_by_name::<()>("drag-update", &[&0.0f64, &32.0f64]);
+            drag.emit_by_name::<()>("drag-end", &[&0.0f64, &32.0f64]);
+            assert!(
+                bubble.is_visible(),
+                "extra gestures must not hide the running refresh"
+            );
+            pump(320);
+            assert!(
+                !bubble.is_visible(),
+                "feather must finish without waiting for fetch"
+            );
+            assert!(!bubble.has_css_class("spinning"));
+            assert!(
+                bar.is_visible() && bar.has_css_class("indeterminate"),
+                "fetch progress stays visible after the feather leaves"
+            );
+            for _ in 0..10 {
+                bar.set_mail_progress(None, false);
+            }
+            assert!(bar.has_css_class("indeterminate"));
+            bar.set_mail_progress(None, true);
+            assert!(bar.is_visible() && bar.has_css_class("static-activity"));
+            bar.set_mail_progress(Some(0.6), false);
+            assert_eq!(bar.fraction(), 0.6);
+            let weak_scroll = scroll.downgrade();
+            let weak_window = window.downgrade();
+            let weak_bar = bar.downgrade();
+            let weak_list = list.downgrade();
+            let weak_bubble = bubble.downgrade();
+            window.destroy();
+            drop((
+                wheel,
+                drag,
+                controllers,
+                scroll,
+                list,
+                bubble,
+                overlay,
+                column,
+                bar,
+                window,
+            ));
+            pump(520); // includes cancellation of the bounded wheel-idle callbacks
+            assert!(
+                weak_scroll.upgrade().is_none(),
+                "controller must release its parent"
+            );
+            assert!(
+                weak_window.upgrade().is_none(),
+                "gesture must release its window"
+            );
+            assert!(
+                weak_bar.upgrade().is_none(),
+                "pulse must release the progress bar"
+            );
+            assert!(
+                weak_list.upgrade().is_none(),
+                "spring must release the list"
+            );
+            assert!(
+                weak_bubble.upgrade().is_none(),
+                "animation must release the bubble"
+            );
+        }
+    }
+
+    #[test]
     fn pull_refresh_only_arms_at_the_top_and_has_a_hard_threshold() {
         let mut state = PullRefreshState::default();
         state.begin(false);
@@ -24465,6 +25668,337 @@ mod tests {
         state.drag_to(PULL_REFRESH_THRESHOLD);
         assert!(state.release());
         assert!(state.cooling);
+    }
+
+    /// T-172: the owner grabbed the scrollbar, dragged the list down, and
+    /// got the refresh bubble and then a refresh. The drag controller
+    /// captures presses for the whole scrolled window, so a press meant
+    /// for the scrollbar reached it too. Dragging a scrollbar is asking to
+    /// move through the list, never to reload it.
+    #[test]
+    fn a_drag_of_the_scrollbar_never_arms_pull_to_refresh() {
+        assert!(
+            !pull_drag_arms(true, true),
+            "at the top or not, the scrollbar is not a pull"
+        );
+        assert!(!pull_drag_arms(false, true));
+        assert!(
+            pull_drag_arms(true, false),
+            "the list body at the top still pulls"
+        );
+        assert!(
+            !pull_drag_arms(false, false),
+            "and a pull below the top is a scroll, as before"
+        );
+
+        // The state agrees: a scrollbar drag cannot reach the threshold,
+        // however far it is dragged.
+        let mut state = PullRefreshState::default();
+        state.begin(pull_drag_arms(true, true));
+        state.drag_to(PULL_REFRESH_MAX);
+        assert!(!state.release(), "a scrollbar drag must not refresh");
+        assert!(!state.cooling);
+    }
+
+    /// T-172: and the widget-side half of the same rule, which the pure
+    /// predicate cannot hold: the press has to be attributed to the
+    /// scrollbar in the first place, and the refresh has to keep the
+    /// reader where they were.
+    #[test]
+    fn the_press_is_attributed_by_pick_and_the_refresh_keeps_its_place() {
+        let src = include_str!("shell.rs");
+        let on_scrollbar = extract_brace_body(
+            src,
+            "fn press_on_scrollbar(scroll: &gtk::ScrolledWindow, x: f64, y: f64) -> bool {",
+        );
+        assert!(
+            on_scrollbar.contains(".pick(x, y, gtk::PickFlags::DEFAULT)")
+                && on_scrollbar.contains("gtk::Scrollbar"),
+            "the widget under the press is what decides, not a guess at \
+             where the scrollbar is drawn"
+        );
+
+        let refresh = extract_brace_body(src, "Msg::Refresh => {");
+        assert!(
+            refresh.contains("self.refresh_list_keeping_place(&sender)")
+                && !refresh.contains("self.reload_list(&sender)"),
+            "asking for mail must not scroll the reader back to the top"
+        );
+    }
+
+    /// T-172: the bubble grows with the pull -- frame one at rest, the
+    /// full bubble at the threshold, and never past the frames that exist
+    /// however hard the list is dragged. The frame follows the pull
+    /// position, which is the whole point of the sequence.
+    #[test]
+    fn the_bubble_grows_with_the_pull_and_stops_at_the_last_frame() {
+        assert_eq!(refresh_pull_icon(0.0, false), "fm-refresh-pull-1-light");
+        assert_eq!(refresh_pull_icon(0.0, true), "fm-refresh-pull-1-dark");
+        let full = format!("fm-refresh-pull-{REFRESH_PULL_FRAMES}-light");
+        assert_eq!(refresh_pull_icon(1.0, false), full);
+        assert_eq!(refresh_pull_icon(4.0, false), full);
+        assert_eq!(refresh_pull_icon(-1.0, false), "fm-refresh-pull-1-light");
+
+        // Monotone in between: a pull that goes further never shows an
+        // earlier frame.
+        let mut previous = 0usize;
+        for step in 0..=20 {
+            let icon = refresh_pull_icon(f64::from(step) / 20.0, false);
+            let frame: usize = icon
+                .trim_start_matches("fm-refresh-pull-")
+                .trim_end_matches("-light")
+                .parse()
+                .expect("the frame number is in the icon name");
+            assert!(frame >= previous, "{icon} came after frame {previous}");
+            previous = frame;
+        }
+    }
+
+    /// T-172: releasing the pull still asks for mail -- and asks for it
+    /// off a timer, so the first frames of the burst are drawn before the
+    /// list is rebuilt on this same thread.
+    #[test]
+    fn the_release_asks_for_mail_after_the_pop_has_started() {
+        let src = include_str!("shell.rs");
+        let body = extract_brace_body(
+            src.split_once("fn spin_pull_refresh(").unwrap().1,
+            "    tx: &relm4::Sender<Msg>,\n) {",
+        );
+        assert!(
+            body.contains("tx.emit(Msg::Refresh)"),
+            "releasing a pull past the threshold has to ask for mail"
+        );
+        let emit = body
+            .find("tx.emit(Msg::Refresh)")
+            .expect("the emit is there");
+        let timer = body
+            .find("timeout_add_local_once")
+            .expect("the emit is scheduled, not immediate");
+        assert!(
+            timer < emit,
+            "the request has to be scheduled after the burst starts, not run on the spot"
+        );
+    }
+
+    /// T-173: the owner asked for the cards to be pulled down with the
+    /// gesture, not just the bubble. The rubber band is the part worth
+    /// pinning: it follows the finger at the start and gives up by the
+    /// end, and it never opens a gap taller than a card.
+    #[test]
+    fn the_cards_follow_the_pull_and_the_rubber_band_holds_them_back() {
+        assert_eq!(pull_list_offset(0.0), 0);
+        assert_eq!(pull_list_offset(-40.0), 0);
+
+        // The first millimetres go almost one for one with the finger...
+        let early = pull_list_offset(8.0);
+        assert!(
+            (7..=8).contains(&early),
+            "the list has to leave with the finger, not lag it: {early}"
+        );
+        // ...and the last ones barely move at all.
+        let at_threshold = pull_list_offset(PULL_REFRESH_THRESHOLD);
+        let at_max = pull_list_offset(PULL_REFRESH_MAX);
+        assert!(
+            at_max - at_threshold < 12,
+            "the band has to be stiff at the end of the pull: {at_threshold} -> {at_max}"
+        );
+        assert!(
+            at_max < PULL_REFRESH_MAX as i32,
+            "the cards never move as far as the finger does"
+        );
+        assert!(f64::from(at_max) <= PULL_LIST_MAX);
+        // T-173: by the time the pull is armed the gap holds the whole
+        // frame of the bubble -- it sits in the opening, not on the cards.
+        assert!(
+            at_threshold >= REFRESH_BUBBLE_PX,
+            "the armed pull has to open a gap the bubble fits in: {at_threshold} px"
+        );
+
+        let mut previous = 0;
+        for step in 1..=64 {
+            let offset = pull_list_offset(f64::from(step) * 2.0);
+            assert!(offset >= previous, "the pull never pushes the cards back");
+            previous = offset;
+        }
+    }
+
+    /// T-173: "and spring back into place when let go". The spring has to
+    /// bounce -- a plain slide home is what was there before and is not
+    /// what was asked for -- and it has to end on exactly zero.
+    #[test]
+    fn the_cards_spring_back_with_a_rebound_and_land_exactly_home() {
+        let start = f64::from(pull_list_offset(PULL_REFRESH_MAX));
+        let frames: Vec<i32> = (0..PULL_SPRING_FRAMES + 2)
+            .map(|step| pull_spring_offset(start, step).unwrap_or(0))
+            .collect();
+
+        assert_eq!(
+            frames[0],
+            start.round() as i32,
+            "frame nought is where the finger left it"
+        );
+        assert!(
+            frames.iter().all(|offset| *offset >= 0),
+            "a margin cannot go negative"
+        );
+        assert_eq!(
+            pull_spring_offset(start, PULL_SPRING_FRAMES),
+            None,
+            "the spring ends, and the caller puts the list exactly home"
+        );
+
+        // The snap back: home within a fifth of a second.
+        let home = frames
+            .iter()
+            .position(|offset| *offset <= 5)
+            .expect("the cards come back");
+        assert!(
+            home <= 6,
+            "the snap has to be quick, not a slide: {home} frames"
+        );
+        // The bounce: the cards come off the stop again afterwards.
+        let rebound = frames[home..].iter().copied().max().unwrap_or(0);
+        assert!(
+            rebound >= 8,
+            "a spring bounces off its stop; this only slid home: rebound {rebound}"
+        );
+        assert!(
+            f64::from(rebound) < start * 0.4,
+            "...and bounces back a fraction of the pull, not most of it: {rebound}"
+        );
+        // And it settles: the tail is quiet well before the window ends.
+        assert!(
+            frames[PULL_SPRING_FRAMES - 4..]
+                .iter()
+                .all(|offset| *offset == 0),
+            "the spring has to be still by the end of its window"
+        );
+        assert_eq!(pull_spring_offset(0.0, 1), None, "nothing to spring back");
+    }
+
+    /// T-173: a spring that is still running when the next drag starts
+    /// does not get to keep moving the list -- the finger owns it now.
+    #[test]
+    fn a_fresh_pull_takes_the_list_back_from_the_running_spring() {
+        let src = include_str!("shell.rs");
+        let spring = extract_brace_body(
+            src,
+            "fn spring_list_back(list: &gtk::ListView, window: &gtk::ApplicationWindow, spring: &Rc<Cell<u64>>) {",
+        );
+        assert!(
+            spring.contains("if spring.get() != generation"),
+            "the animation has to check it still owns the list on every frame"
+        );
+        assert!(
+            spring.contains("has_css_class(\"reduce-motion\")"),
+            "reduce-motion gets the end state without the frames"
+        );
+
+        let begin = src
+            .find("pull_drag.connect_drag_begin(move |_, x, y| {")
+            .expect("the drag begin handler is there");
+        let end = src[begin..]
+            .find("pull_drag.connect_drag_update")
+            .expect("the update handler follows it");
+        assert!(
+            src[begin..begin + end].contains("spring.set(spring.get().wrapping_add(1))"),
+            "starting a drag has to retire the spring that is still running"
+        );
+    }
+
+    /// T-173: letting go always brings the cards home, whether or not the
+    /// pull went far enough to ask for mail.
+    #[test]
+    fn letting_go_of_the_pull_always_springs_the_cards_back() {
+        let src = include_str!("shell.rs");
+        let body = extract_brace_body(src, "pull_drag.connect_drag_end(move |_, _, _| {");
+        let spring = body
+            .find("spring_list_back(&list, &window, &spring)")
+            .expect("the release springs the cards back");
+        let branch = body.find("if state.borrow_mut().release()").expect("...");
+        assert!(
+            spring < branch,
+            "the cards come home on both branches, so the spring cannot sit inside one"
+        );
+    }
+
+    /// T-172: the refresh plays the burst once, then turns for as long as
+    /// the mail takes, and only then lets the feather go.
+    #[test]
+    fn the_burst_plays_once_and_the_turn_carries_the_wait() {
+        assert_eq!(
+            refresh_frame_icon(0, None, false).as_deref(),
+            Some("fm-refresh-burst-1-light")
+        );
+        assert_eq!(
+            refresh_frame_icon(REFRESH_BURST_FRAMES - 1, None, true).as_deref(),
+            Some(&*format!("fm-refresh-burst-{REFRESH_BURST_FRAMES}-dark"))
+        );
+        // The turn starts where the burst ends and loops from there.
+        assert_eq!(
+            refresh_frame_icon(REFRESH_BURST_FRAMES, None, false).as_deref(),
+            Some("fm-refresh-spin-1-light")
+        );
+        assert_eq!(
+            refresh_frame_icon(REFRESH_BURST_FRAMES + REFRESH_SPIN_FRAMES, None, false).as_deref(),
+            Some("fm-refresh-spin-1-light")
+        );
+        // Once the feather is leaving, it counts from that tick and the
+        // animation ends when the last outro frame is drawn.
+        let start = REFRESH_BURST_FRAMES + REFRESH_SPIN_FRAMES;
+        assert_eq!(
+            refresh_frame_icon(start, Some(start), false).as_deref(),
+            Some("fm-refresh-outro-1-light")
+        );
+        assert_eq!(
+            refresh_frame_icon(start + REFRESH_OUTRO_FRAMES - 1, Some(start), false).as_deref(),
+            Some(&*format!("fm-refresh-outro-{REFRESH_OUTRO_FRAMES}-light"))
+        );
+        assert_eq!(
+            refresh_frame_icon(start + REFRESH_OUTRO_FRAMES, Some(start), false),
+            None,
+            "the animation is over when the outro has played"
+        );
+    }
+
+    #[test]
+    fn refresh_acknowledgement_fades_and_ends_at_half_a_second() {
+        assert_eq!(refresh_feedback_opacity(0), Some(1.0));
+        assert_eq!(refresh_feedback_opacity(340), Some(1.0));
+        assert_eq!(refresh_feedback_opacity(420), Some(0.5));
+        assert!(refresh_feedback_opacity(499).unwrap() < 0.001);
+        assert_eq!(refresh_feedback_opacity(500), None);
+        assert_eq!(refresh_feedback_opacity(20_000), None);
+        let samples: Vec<_> = (340..500)
+            .map(|ms| refresh_feedback_opacity(ms).unwrap())
+            .collect();
+        assert!(samples.windows(2).all(|pair| pair[1] <= pair[0]));
+    }
+
+    /// T-172: every frame these functions can name has to be in the icon
+    /// bundle, in both cuts. A missing file is not a crash -- GTK draws
+    /// nothing -- so the bubble would simply vanish mid-pull for whoever
+    /// hit that frame, and nothing in a normal run would say why.
+    #[test]
+    fn every_refresh_frame_is_in_the_icon_bundle() {
+        let bundle = include_str!("../assets/icons/fm-icons.gresource.xml");
+        let mut named = Vec::new();
+        for dark in [false, true] {
+            for step in 0..=40 {
+                named.push(refresh_pull_icon(f64::from(step) / 40.0, dark));
+            }
+            let start = REFRESH_BURST_FRAMES + REFRESH_SPIN_FRAMES;
+            for tick in 0..start + REFRESH_SPIN_FRAMES {
+                named.extend(refresh_frame_icon(tick, None, dark));
+                named.extend(refresh_frame_icon(tick, Some(0), dark));
+            }
+        }
+        for icon in named {
+            assert!(
+                bundle.contains(&format!("<file>{icon}.svg</file>")),
+                "{icon} is not in the icon bundle"
+            );
+        }
     }
 
     #[test]

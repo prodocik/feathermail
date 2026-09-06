@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0 — 2026-09-06
+
+Smoother refresh feedback, visible loading progress and clearer settings, with fixes for dark HTML mail and folder menus.
+
+### Interface
+
+- Pull down with the mouse or scroll wheel to refresh: the list follows the gesture and springs back smoothly. The feather bubble expands, pops and fades away within half a second, even while the server is still working.
+- Fetching mail now shows a slim activity bar in the sidebar. Initial mailbox downloads retain their measured percentage. Reduce animations keeps a static indicator and disables movement.
+- Settings sections have matching icons. Check for updates shows that it is checking, then keeps the result or error below the button.
+- Buttons and navigation use short, subtle transitions, with support for reduced motion.
+
+### Fixes
+
+- Refresh animations no longer jump between wheel steps or disappear abruptly when a drag ends. Dragging the scrollbar no longer triggers a refresh, and list position is preserved during synchronization.
+- Folder context menus stay open while background folder counts update.
+- HTML messages with their own light paper background remain readable in the dark theme.
+- Refresh and scroll handlers release their widgets when the window closes, and hidden indicators stop animating.
+- MCP confirmation text uses the correct singular form for one conversation.
+
 ## 0.3.0 — 2026-09-02
 
 Adding a mailbox is the whole of this release: accounts you are already signed into on this desktop can be

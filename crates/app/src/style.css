@@ -29,6 +29,13 @@ window.fm-shell button {
   background-image: none;
 }
 
+/* T-174: brief feedback, with the existing reduce-motion override below. */
+window.fm-shell .btn-icon,
+window.fm-shell .nav-item,
+window.fm-shell .compose-button {
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
 /* T-097(5): no focus ring anywhere. T-054 gave every interactive surface a
    shared 2px `@focus_ring` outline; the owner's answer on the live desk was
    that the blue border has to go from everywhere, so these selectors now
@@ -1378,26 +1385,24 @@ button.search-hit:hover {
   padding: 8px 12px;
 }
 
+/* T-172: the bubble is the drawing, not this box. The frames
+   (fm-refresh-*) carry the glass, the highlights and the feather inside
+   it, so painting a second circle here would put a bubble inside a
+   bubble. What is left is the fade, which follows how far the list is
+   pulled. */
 .pull-refresh-bubble {
-  color: @accent;
-  background-color: @paper_pane;
-  border: 1px solid @stroke_soft;
-  border-radius: 999px;
-  padding: 7px;
+  background: none;
+  border: none;
+  padding: 0;
   transition: opacity 120ms ease-out;
 }
-.pull-refresh-bubble.armed {
-  color: @accent_deep;
-  background-color: @paper_selected;
-  border-color: alpha(@accent, 0.28);
-}
-@keyframes pull-refresh-burst {
-  0% { opacity: 1; }
-  60% { opacity: 0.82; }
-  100% { opacity: 0; }
-}
-.pull-refresh-bubble.burst {
-  animation: pull-refresh-burst 360ms ease-out 1;
+/* Past the threshold and during the refresh the frames say everything --
+   these classes stay because the shell reads them, and because
+   reduce-motion still needs a way to tell the two states apart. */
+.pull-refresh-bubble.armed,
+.pull-refresh-bubble.spinning {
+  background: none;
+  border: none;
 }
 
 window.fm-shell.reduce-motion * {
@@ -1651,6 +1656,9 @@ button.search-load-more:hover {
 
 .sync-progress-bar progress {
   min-height: 3px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
   border: none;
   border-radius: 999px;
   background-color: @accent;
@@ -1699,4 +1707,11 @@ scrollbar slider:active {
 scrollbar.overlay-indicator:not(.hovering):not(.dragging) slider {
   background-color: @ink_tertiary;
   border: 1px solid transparent;
+}
+
+/* T-175: the update result stays with its control, above the Inbox toast layer. */
+.update-check-status {
+  color: @ink_secondary;
+  font-size: calc(13px * var(--fm-scale));
+  margin-top: 12px;
 }

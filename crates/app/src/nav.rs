@@ -50,6 +50,20 @@ impl SettingsPage {
         Self::Diagnostics,
     ];
 
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::General => "fm-settings-symbolic",
+            Self::Appearance => "fm-sun-symbolic",
+            Self::Notifications => "fm-bell-symbolic",
+            Self::Privacy => "fm-shield-symbolic",
+            Self::Accounts => "fm-accounts-symbolic",
+            Self::AiMcp => "fm-server-symbolic",
+            Self::Shortcuts => "fm-keyboard-symbolic",
+            Self::About => "fm-info-symbolic",
+            Self::Diagnostics => "fm-diagnostics-symbolic",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",

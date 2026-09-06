@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use feathermail_html::{
-    sanitize_message_html, BodyContent, SanitizeOptions, SanitizeReport, DEFAULT_MAX_INPUT_BYTES,
+    declares_own_background, sanitize_message_html, BodyContent, SanitizeOptions, SanitizeReport,
+    DEFAULT_MAX_INPUT_BYTES,
 };
 use gtk::gdk;
 use relm4::gtk;
@@ -345,6 +346,26 @@ pub struct HtmlPalette {
 }
 
 impl HtmlPalette {
+    /// T-171: the palette a *letter* is rendered on, which is not always
+    /// the palette of the shell around it.
+    ///
+    /// In dark mode the document is painted `#181b1f` with `#f3f4f6`
+    /// text. A letter that paints its own white background but leaves the
+    /// text colour to the document then renders pale grey on white --
+    /// the owner's report, and only for some letters, because only some
+    /// letters bring their own paper. Such a letter is rendered light:
+    /// it was designed against white, and every colour it sets itself --
+    /// including the ones it sets for text -- was chosen for that.
+    ///
+    /// The alternative, keeping the dark document and forcing dark ink on
+    /// any element that paints a background, breaks the mirror case: a
+    /// letter designed dark would get dark text on its own dark panel.
+    /// Following the letter cannot produce that, because a letter is
+    /// consistent with itself.
+    pub fn for_message(dark: bool, sanitized: &str) -> Self {
+        Self::for_dark(dark && !declares_own_background(sanitized))
+    }
+
     pub fn for_dark(dark: bool) -> Self {
         if dark {
             Self {
@@ -1267,6 +1288,46 @@ mod tests {
         let dark = wrap_sanitized_document("x", false, HtmlPalette::for_dark(true));
         assert!(dark.contains("#f3f4f6"), "{dark}");
         assert!(dark.contains("#60a5fa"), "{dark}");
+    }
+
+    /// T-171: the owner turned the dark theme on and some letters showed
+    /// pale text on their own white paper. A letter that brings its own
+    /// background is rendered on the light palette, whatever the shell's
+    /// theme is; a letter that brings none still follows the theme.
+    #[test]
+    fn a_letter_with_its_own_paper_is_rendered_light_even_in_the_dark_theme() {
+        let own_paper = r##"<table bgcolor="#ffffff"><tr><td>Hi</td></tr></table>"##;
+        let plain = "<p>Hi</p>";
+
+        let dark_plain = HtmlPalette::for_message(true, plain);
+        assert_eq!(
+            dark_plain,
+            HtmlPalette::for_dark(true),
+            "an ordinary letter keeps the dark theme"
+        );
+
+        let dark_own_paper = HtmlPalette::for_message(true, own_paper);
+        assert_eq!(
+            dark_own_paper,
+            HtmlPalette::for_dark(false),
+            "a letter that paints its own paper is rendered light, or its              unstyled text is our light ink on its white background"
+        );
+
+        // The whole document follows, not just the ink: the pane's paper
+        // and the link colour are the light ones too.
+        let wrapped = wrap_sanitized_document(own_paper, false, dark_own_paper);
+        assert!(wrapped.contains("background:#ffffff"), "{wrapped}");
+        assert!(wrapped.contains("color:#0b0c0e"), "{wrapped}");
+
+        // And in the light theme nothing changes either way.
+        assert_eq!(
+            HtmlPalette::for_message(false, own_paper),
+            HtmlPalette::for_dark(false)
+        );
+        assert_eq!(
+            HtmlPalette::for_message(false, plain),
+            HtmlPalette::for_dark(false)
+        );
     }
 
     #[test]

@@ -556,6 +556,13 @@ pub enum Msg {
         /// same background thread rather than cloned on the GTK one.
         chip_folders: Vec<FolderSummary>,
     },
+    /// T-170: a sidebar row's `⋮` menu just closed. The sidebar recount
+    /// that arrived while it was open was held back rather than applied
+    /// (`refill` throws every row away, and the open menu with them), so
+    /// this is where the held-back rebuild is finally asked for. Carries
+    /// nothing: what to draw is read from Core again, exactly as any
+    /// other `refill_nav`.
+    NavMenuClosed,
     /// T-080: completion of the background `Core::lookup_body` disk read
     /// kicked off by `App::request_body`/`App::lookup_body_async` -- the
     /// exact same `gen`-guarded shape as `ThreadsLoaded` above, so a reply

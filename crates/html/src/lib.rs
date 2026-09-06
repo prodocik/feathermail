@@ -35,6 +35,7 @@ mod error;
 mod headers;
 mod hidden;
 mod mime_tree;
+mod paper;
 mod prescan;
 mod rfc2047;
 mod sanitize;
@@ -46,6 +47,7 @@ mod transfer;
 pub use content_type::{ContentDisposition, ContentType};
 pub use error::DecodeError;
 pub use headers::Headers;
+pub use paper::declares_own_background;
 pub use rfc2047::decode_encoded_words;
 pub use sanitize::{
     sanitize, sanitize_message_html, SanitizeOptions, SanitizeReport, SanitizedHtml,

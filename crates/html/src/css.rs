@@ -170,6 +170,45 @@ pub(crate) fn declares_tiny_image_dimension(css: &str) -> bool {
         .any(|(name, value)| matches!(name, "width" | "height") && declares_tiny_dimension(value))
 }
 
+/// T-171: does this inline declaration list paint a background?
+///
+/// Asked of a `style=` attribute so the reading pane can tell a letter
+/// that brings its own paper from one that borrows the pane's. Runs the
+/// same parser and allow-list that will feed WebKit, for the same reason
+/// [`declares_tiny_image_dimension`] does: a substring search would find
+/// backgrounds in comments and malformed declarations that never paint.
+pub(crate) fn declares_background(css: &str) -> bool {
+    paints_background(&sanitize_declaration_list(css))
+}
+
+/// T-171: the same question of a whole `<style>` block.
+pub(crate) fn stylesheet_declares_background(css: &str) -> bool {
+    paints_background(&sanitize_stylesheet(css))
+}
+
+/// Normalized CSS from the two functions above is `name:value;` runs,
+/// bare for an attribute and inside `selector{...}` for a stylesheet.
+///
+/// Only the three properties that actually paint count -- `background-position`
+/// and its siblings move a background nobody set -- and only when the value
+/// is a background rather than the absence of one. A selector splits off
+/// ahead of any `:` it contains, so `a:hover{}` cannot be read as a
+/// declaration named `a`.
+fn paints_background(normalized: &str) -> bool {
+    normalized
+        .split(['{', '}', ';'])
+        .filter_map(|declaration| declaration.split_once(':'))
+        .any(|(name, value)| {
+            matches!(
+                name.trim(),
+                "background" | "background-color" | "background-image"
+            ) && !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "none" | "transparent" | "inherit" | "initial" | "unset" | "revert"
+            )
+        })
+}
+
 /// Narrows every `<style>` block in `html` to the allow-listed CSS subset.
 ///
 /// The scan tolerates attributes on the start tag (`<style id="x">`) even
