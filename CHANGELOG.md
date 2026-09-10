@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.1 — 2026-09-10
+
+Clicking an email address now composes in Feather Mail, sending shows its progress, and letters in non-Latin scripts arrive readable.
+
+### Interface
+
+- Clicking an address in a message opens Feather Mail's own composer with From and To filled in, instead of handing the address to another mail app. A `mailto:` link from a browser or another app reaches the running window; no second instance is started. Settings → General shows which app handles email links and offers **Make default**.
+- While a letter is being sent, the sidebar activity bar says "Sending…" until the server confirms it.
+
+### Fixes
+
+- Letters written in Cyrillic or any other non-ASCII text now declare their UTF-8 encoding, so recipients no longer see garbled characters. Server-side draft copies declare it too.
+- Each autosave of a draft no longer leaves an extra copy in the server's Drafts folder, and sending a draft removes its copy from Drafts along with the local draft.
+- With several accounts, a queued send is picked up right away instead of waiting for the other accounts' idle turns.
+
 ## 0.4.0 — 2026-09-06
 
 Smoother refresh feedback, visible loading progress and clearer settings, with fixes for dark HTML mail and folder menus.

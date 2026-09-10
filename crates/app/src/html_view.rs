@@ -436,15 +436,21 @@ pub enum LinkDecision {
     Refuse,
     /// `http`/`https` with the confirm-links setting off.
     Open,
-    /// Everything else that is safe to hand to the desktop handler:
-    /// `http`/`https` with the setting on, and `mailto:` (D44: non-http
-    /// always confirms).
+    /// `http`/`https` with the confirm-links setting on: ask, then hand
+    /// the URI to the desktop browser.
     Confirm,
+    /// `mailto:` -- T-178: an address in a letter is a request to write
+    /// to it, and this is the mail client. The link never leaves the
+    /// app: the shell parses it and opens its own composer with the
+    /// recipient filled in. Handing it to the desktop's default mail
+    /// handler (as `Confirm` did) opened whichever client the desktop
+    /// remembered, which on the owner's machine was not this one.
+    Compose,
 }
 
-/// Classify `uri` for the external-browser path. The WebView itself
+/// Classify `uri` for a click inside a letter. The WebView itself
 /// never navigates to these — [`IsolatedHtmlView`] intercepts the click
-/// and this function decides whether to launch, ask, or refuse.
+/// and this function decides whether to launch, ask, compose, or refuse.
 pub fn link_decision(uri: &str, confirm_http: bool) -> LinkDecision {
     let scheme = uri
         .split_once(':')
@@ -459,7 +465,7 @@ pub fn link_decision(uri: &str, confirm_http: bool) -> LinkDecision {
                 LinkDecision::Open
             }
         }
-        "mailto" => LinkDecision::Confirm,
+        "mailto" => LinkDecision::Compose,
         _ => LinkDecision::Refuse,
     }
 }
@@ -1350,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn link_decision_http_follows_the_setting_and_mailto_always_confirms() {
+    fn link_decision_http_follows_the_setting() {
         assert_eq!(
             link_decision("https://example.com/a", false),
             LinkDecision::Open
@@ -1359,10 +1365,24 @@ mod tests {
             link_decision("http://example.com/a", true),
             LinkDecision::Confirm
         );
-        assert_eq!(
-            link_decision("mailto:user@example.com", false),
-            LinkDecision::Confirm
-        );
+    }
+
+    /// T-178: a `mailto:` click stays inside the app whatever the
+    /// confirm-links setting says -- it opens this client's composer,
+    /// not the desktop's idea of a mail handler.
+    #[test]
+    fn link_decision_mailto_composes_in_this_client() {
+        for confirm in [false, true] {
+            assert_eq!(
+                link_decision("mailto:user@example.com", confirm),
+                LinkDecision::Compose
+            );
+            assert_eq!(
+                link_decision("MAILTO:user@example.com?subject=Hi", confirm),
+                LinkDecision::Compose,
+                "the scheme is case-insensitive"
+            );
+        }
     }
 
     #[test]

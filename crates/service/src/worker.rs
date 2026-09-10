@@ -1330,8 +1330,34 @@ fn run(
             // simply skipped this pass, not corrupted -- the next
             // iteration with no pending fetch resumes the round robin
             // exactly where `pick_account`'s internal cursor already was.
+            // T-179: next in line is the account whose queued operation
+            // has waited longest -- a Send just clicked must not sit out
+            // every other account's IDLE slice (up to `accounts - 1`
+            // times `MULTI_ACCOUNT_IDLE_SECS`) because the round robin
+            // happened to be elsewhere. `Wake` already ends the running
+            // slice; this is what makes the pass after it go to the
+            // right mailbox. An account still serving a connect backoff
+            // is *not* jumped to: its operation stays pending either
+            // way, so preferring it here would retry the connect on
+            // every pass -- exactly the hot loop D32 rules out.
             let selected = preferred_pending_account(&pending_fetches.borrow())
+                .or_else(|| {
+                    core.next_due_operation_account(now)
+                        .ok()
+                        .flatten()
+                        .filter(|id| connect_due(&connect_backoff, id, now))
+                })
                 .or_else(|| next_refresh_account(&sources))
+                // Any of the three jumps above skips `pick_account`, which
+                // is the only other place `account_count` is refreshed. On
+                // the very first pass it still holds its starting `1`, and
+                // a jump taken then would run this turn as a single-account
+                // profile: keep the session, `IDLE` for the whole ceiling,
+                // and never reach the other accounts. Caught by
+                // `a_failing_folder_sync_does_not_crash_the_worker_or_evict_
+                // the_account_from_its_turn` the moment T-179 made a queued
+                // operation jump the round robin at startup.
+                .inspect(|_| refresh_account_count(&core, &mut account_count))
                 .or_else(|| {
                     pick_account(
                         &core,
@@ -2598,6 +2624,26 @@ fn pick_account(
         }
     }
     None
+}
+
+/// Re-reads how many accounts the profile has, for a pass that picked its
+/// account without going through [`pick_account`] (T-179). Never below one:
+/// a jump is only ever taken *to* an existing account, and the loop's
+/// `account_count > 1` branches must not see a zero.
+fn refresh_account_count(core: &Core, count: &mut usize) {
+    if let Ok(accounts) = core.list_accounts() {
+        *count = accounts.len().max(1);
+    }
+}
+
+/// Whether `account` may be connected to right now: `true` unless it is
+/// serving a connect backoff whose retry moment has not come yet (T-179).
+/// The same rule `pick_account` applies inside its lap, lifted out so the
+/// queue-driven preference above can honour it without a second cursor.
+fn connect_due(backoff: &HashMap<String, (u32, i64)>, account: &AccountId, now: i64) -> bool {
+    backoff
+        .get(account.as_str())
+        .is_none_or(|(_, next_attempt_at)| *next_attempt_at <= now)
 }
 
 /// Seconds until the earliest account still serving a connect backoff is
@@ -4666,6 +4712,59 @@ mod tests {
         );
     }
 
+    /// T-179: three accounts, the round robin starts at the first, and
+    /// the only queued operation belongs to the last. The worker must go
+    /// to that account *first* -- not visit the two quiet ones ahead of
+    /// it -- because on a real profile each visit is an IDLE slice and a
+    /// clicked Send was sitting behind a minute of them. Real
+    /// `SystemClock` for the same reason as the test above.
+    #[test]
+    fn a_queued_operation_pulls_the_worker_to_its_account_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        {
+            Core::open(&path).unwrap();
+        }
+        seed_account_with_own_rows(&path, "aaa-quiet");
+        seed_account_with_own_rows(&path, "mmm-quiet");
+        seed_account_with_own_rows(&path, "zzz-busy");
+
+        let mut core = Core::open(&path).unwrap();
+        core.dispatch(Command::Archive {
+            account_id: AccountId("zzz-busy".into()),
+            thread_ids: vec![ThreadId("t-zzz-busy".into())],
+        })
+        .unwrap();
+        drop(core);
+
+        let factory = SelectiveFactory {
+            unreachable: vec![],
+            attempts: Arc::new(Mutex::new(Vec::new())),
+            applies: Arc::new(Mutex::new(Vec::new())),
+        };
+        let attempts = Arc::clone(&factory.attempts);
+        let applies = Arc::clone(&factory.applies);
+        let handle = start(&path, factory, |_| {});
+
+        wait_until(
+            || !applies.lock().unwrap().is_empty(),
+            Duration::from_secs(5),
+        );
+        handle.shutdown();
+
+        let seen = attempts.lock().unwrap().clone();
+        assert_eq!(
+            seen.first().map(String::as_str),
+            Some("zzz-busy"),
+            "the worker connected somewhere else before the account with work: {seen:?}"
+        );
+        let applied = applies.lock().unwrap().clone();
+        assert_eq!(
+            applied,
+            vec![("zzz-busy".to_string(), "t-zzz-busy".to_string())]
+        );
+    }
+
     /// Connect backoff is per account. Two unreachable accounts sit ahead
     /// of a healthy one in the round-robin (`list_accounts` orders by
     /// `created_at`, then id, and the seed gives all three the same
@@ -4712,16 +4811,24 @@ mod tests {
             applies.lock().unwrap().clone(),
             vec![("zzz-healthy".to_string(), "t-zzz-healthy".to_string())]
         );
-        // And each unreachable account was tried once, not once per lap:
-        // its own backoff deadline has not come round yet.
+        // And no unreachable account was tried more than once: its own
+        // backoff deadline has not come round yet. Since T-179 the queued
+        // archive pulls the worker to the healthy account *first*, so the
+        // broken ones may not have been tried at all by the time the apply
+        // lands -- "at most once" is the D32 property, "exactly once" was
+        // an artefact of the plain round robin.
         let tried = attempts.lock().unwrap().clone();
         for broken in ["aaa-broken", "bbb-broken"] {
-            assert_eq!(
-                tried.iter().filter(|id| id.as_str() == broken).count(),
-                1,
+            assert!(
+                tried.iter().filter(|id| id.as_str() == broken).count() <= 1,
                 "{broken} was retried before its own backoff was due: {tried:?}"
             );
         }
+        assert_eq!(
+            tried.first().map(String::as_str),
+            Some("zzz-healthy"),
+            "the account with the queued archive goes first: {tried:?}"
+        );
     }
 
     /// T-080 end-to-end: a `FetchBody` sent through a real [`SyncHandle`]

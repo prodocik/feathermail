@@ -88,6 +88,32 @@ impl Core {
         })
     }
 
+    /// T-179: the account whose pending operation has been waiting the
+    /// longest and is due right now, or `None` when nothing is due. This
+    /// is the queue's answer to "who should the worker connect to next":
+    /// a `Send` queued for account A must not wait out every other
+    /// account's IDLE slice just because the round robin happened to be
+    /// somewhere else when the person clicked. The order matches
+    /// `claim_next` so the worker connecting here is guaranteed to find
+    /// that same operation on its first `tick_for_account`.
+    pub fn next_due_operation_account(&self, now: i64) -> Result<Option<AccountId>, CoreError> {
+        let conn = self.db.conn();
+        let account: Option<String> = conn
+            .query_row(
+                "SELECT account_id
+                 FROM operations
+                 WHERE status = 'pending'
+                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?1)
+                 ORDER BY created_at ASC, seq ASC
+                 LIMIT 1",
+                params![now],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(account.map(AccountId))
+    }
+
     /// Claims the oldest due operation across **every** account and applies
     /// it. Correct only when the caller's `provider` can serve any account
     /// -- which a live IMAP session cannot: it is logged in to exactly one
@@ -679,6 +705,49 @@ mod tests {
         assert_eq!(retry_delay_secs(8), 480);
         assert_eq!(retry_delay_secs(9), 900);
         assert_eq!(retry_delay_secs(20), 900);
+    }
+
+    /// T-179: the worker asks the queue which account to connect to next
+    /// so a queued `Send` is not served only when the round robin comes
+    /// back around. The oldest due operation decides, and one that is
+    /// still sitting out a retry delay does not count.
+    #[test]
+    fn the_account_with_the_oldest_due_operation_is_named_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::open(dir.path().join("mail.db")).unwrap();
+        core.set_now(FIXTURE_NOW);
+        seed(&core);
+        seed_second_account(&core, "jane");
+        assert_eq!(core.next_due_operation_account(FIXTURE_NOW).unwrap(), None);
+
+        core.dispatch(Command::Archive {
+            account_id: AccountId("jane".into()),
+            thread_ids: vec![ThreadId("t2".into())],
+        })
+        .unwrap();
+        archive(&mut core);
+        assert_eq!(
+            core.next_due_operation_account(FIXTURE_NOW).unwrap(),
+            Some(AccountId("jane".into()))
+        );
+
+        // Jane's operation is pushed into a retry delay: John's, the only
+        // one due right now, is the answer until that delay elapses.
+        core.db
+            .conn()
+            .execute(
+                "UPDATE operations SET next_attempt_at = ?1 WHERE account_id = 'jane'",
+                params![FIXTURE_NOW + 60],
+            )
+            .unwrap();
+        assert_eq!(
+            core.next_due_operation_account(FIXTURE_NOW).unwrap(),
+            Some(AccountId("john".into()))
+        );
+        assert_eq!(
+            core.next_due_operation_account(FIXTURE_NOW + 60).unwrap(),
+            Some(AccountId("jane".into()))
+        );
     }
 
     #[test]

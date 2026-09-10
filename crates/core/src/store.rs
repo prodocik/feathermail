@@ -1824,6 +1824,54 @@ impl Core {
         Ok(outgoing)
     }
 
+    /// T-179: the letter is sent, so its draft is finished with. Drops the
+    /// local `drafts` row (its attachments cascade) and cancels any
+    /// `sync_draft` still queued for it -- one of those landing after the
+    /// send would put the sent letter back into the server's Drafts. The
+    /// return names the server copy to remove: the Drafts mailbox and the
+    /// UID the last `sync_draft` recorded, or `None` when the draft never
+    /// reached the server (or the account has no Drafts mailbox). The
+    /// caller deletes that copy best-effort; the local bookkeeping here
+    /// does not wait for it.
+    pub fn finish_sent_draft(
+        &self,
+        account_id: &AccountId,
+        outbox_id: &str,
+    ) -> Result<Option<(String, u32)>, CoreError> {
+        self.require_account(account_id.as_str())?;
+        let draft_id: Option<String> = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT draft_id FROM outbox WHERE account_id = ?1 AND id = ?2",
+                params![account_id.as_str(), outbox_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .flatten();
+        let Some(draft_id) = draft_id else {
+            return Ok(None);
+        };
+        let remote_uid: Option<i64> = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT remote_uid FROM drafts WHERE account_id = ?1 AND id = ?2",
+                params![account_id.as_str(), draft_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .flatten();
+        let mailbox = self.drafts_remote_folder(account_id)?;
+        self.delete_draft(account_id, &DraftId(draft_id))?;
+        Ok(match (mailbox, remote_uid) {
+            (Some(mailbox), Some(uid)) if uid > 0 => Some((mailbox, uid as u32)),
+            _ => None,
+        })
+    }
+
     pub fn mark_outbox_sent(&self, account_id: &AccountId, id: &str) -> Result<(), CoreError> {
         let changed = self
             .db
@@ -5448,6 +5496,89 @@ mod tests {
             .unwrap();
 
         assert_eq!(core.drafts_remote_folder(&john()).unwrap(), None);
+    }
+
+    /// T-179: after a send the draft is gone locally, its pending upload
+    /// is cancelled, and the caller is told which server copy to remove.
+    #[test]
+    fn a_sent_draft_is_finished_with_and_names_its_server_copy() {
+        let mut core = Core::memory().unwrap();
+        seed(&core);
+        core.db
+            .conn()
+            .execute(
+                "INSERT INTO folders (id, account_id, remote_id, name, kind) \
+                 VALUES ('drafts', 'john', 'Cloud/Drafts', 'Drafts', 'drafts')",
+                [],
+            )
+            .unwrap();
+        core.set_now(10);
+        let draft = core
+            .save_draft(
+                &john(),
+                None,
+                DraftContent {
+                    to: "someone@example.test".into(),
+                    ..draft_content("private text")
+                },
+            )
+            .unwrap();
+        let revision: i64 = core
+            .db
+            .conn()
+            .query_row(
+                "SELECT sync_revision FROM drafts WHERE id = ?1",
+                [draft.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(core
+            .mark_draft_remote_synced(&john(), &draft.id, revision, Some(41))
+            .unwrap());
+        let operation = core.queue_draft_send(&john(), &draft.id).unwrap();
+        let outbox_id: String = core
+            .db
+            .conn()
+            .query_row(
+                "SELECT target_id FROM operations WHERE id = ?1",
+                [operation.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(
+            core.finish_sent_draft(&john(), &outbox_id).unwrap(),
+            Some(("Cloud/Drafts".to_string(), 41)),
+            "the server copy the last sync recorded is the one to remove"
+        );
+        assert!(
+            core.get_draft(&john(), &draft.id).is_err(),
+            "a sent letter is not a draft any more"
+        );
+        let live_uploads: i64 = core
+            .db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM operations WHERE op = 'sync_draft' \
+                   AND target_id = ?1 AND status IN ('pending', 'failed')",
+                [draft.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            live_uploads, 0,
+            "no upload may put the sent letter back into Drafts"
+        );
+        assert_eq!(
+            core.load_outbox(&john(), &outbox_id).unwrap().draft_id,
+            None,
+            "the outbox row outlives the draft, so a retry still finds it sent"
+        );
+        assert_eq!(
+            core.finish_sent_draft(&john(), &outbox_id).unwrap(),
+            None,
+            "finishing twice is idempotent"
+        );
     }
 
     #[test]

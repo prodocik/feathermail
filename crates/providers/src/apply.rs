@@ -110,6 +110,32 @@ impl<L: RemoteLocator> ImapMailProvider<L> {
         &mut self.session
     }
 
+    /// T-179: remove one server-side draft copy. Every `sync_draft`
+    /// APPENDs a fresh copy (the wire has no "replace"), so without this
+    /// the Drafts mailbox grew by one message per autosave and kept the
+    /// letter after it was sent. Scoped to the one UID with `UID EXPUNGE`
+    /// (UIDPLUS) -- a plain `EXPUNGE` would take any message another
+    /// client had marked `\Deleted` with it, so without UIDPLUS this
+    /// refuses rather than guesses. Deleting a UID that is already gone
+    /// is success: the copy is not there, which is what was asked.
+    pub fn delete_draft_copy(&mut self, mailbox: &str, uid: u32) -> Result<(), ApplyError> {
+        let uidplus = self
+            .session
+            .capabilities()
+            .map_err(connect_to_apply)?
+            .uidplus;
+        if !uidplus {
+            return Err(ApplyError::Unsupported);
+        }
+        self.ensure_selected(mailbox)?;
+        self.session
+            .uid_store_flag(&[uid], "\\Deleted", true)
+            .map_err(connect_to_apply)?;
+        self.session.uid_expunge(&[uid]).map_err(connect_to_apply)?;
+        self.selected = None;
+        Ok(())
+    }
+
     fn ensure_selected(&mut self, folder: &str) -> Result<(), ApplyError> {
         if self.selected.as_deref() == Some(folder) {
             return Ok(());

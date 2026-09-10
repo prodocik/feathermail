@@ -85,6 +85,14 @@ pub trait MailSession: MailProvider {
         Err(ApplyError::Unsupported)
     }
 
+    /// T-179: removes one draft copy the server holds, by the UID an
+    /// earlier [`Self::append_draft`] returned. `append_draft` can only
+    /// add, so this is what keeps Drafts at one copy per letter across
+    /// autosaves and empties it of a letter once that letter is sent.
+    fn delete_draft(&mut self, _mailbox: &str, _uid: u32) -> Result<(), ApplyError> {
+        Err(ApplyError::Unsupported)
+    }
+
     /// Lists the account's server mailboxes and converts them to Core's
     /// protocol-agnostic discovery shape. The worker calls this once when
     /// an account still has only its local placeholder Inbox, before it
@@ -284,7 +292,19 @@ impl MailProvider for SendingSession {
         self.inner.append_sent(&sent_folder, &raw)?;
         self.outbox
             .mark_outbox_sent(&op.account_id, &op.target_id)
-            .map_err(core_err_to_apply)
+            .map_err(core_err_to_apply)?;
+        // T-179: the letter is in Sent, so it leaves Drafts -- locally and
+        // on the server. The owner: "по-моему он ещё создаёт какой-то
+        // лишний черновик после отправки". Best-effort on the wire: the
+        // message is delivered and appended, and a Drafts copy that could
+        // not be removed right now is not a reason to report the send as
+        // failed (that would retry a send that is already `sent`).
+        if let Ok(Some((mailbox, uid))) =
+            self.outbox.finish_sent_draft(&op.account_id, &op.target_id)
+        {
+            let _ = self.inner.delete_draft(&mailbox, uid);
+        }
+        Ok(())
     }
 }
 
@@ -311,12 +331,31 @@ impl SendingSession {
             .map_err(core_err_to_apply)?
             .ok_or(ApplyError::Unsupported)?;
         let message = build_draft_message(&draft)?;
+        let previous_uid = draft.remote_uid;
         let remote_uid = self
             .inner
             .append_draft(&drafts_folder, &message.formatted())?;
-        self.outbox
+        let recorded = self
+            .outbox
             .mark_draft_remote_synced(&op.account_id, &draft_id, revision, remote_uid)
             .map_err(core_err_to_apply)?;
+        // T-179: APPEND only ever adds, so the copy this revision replaces
+        // has to be removed by hand, or Drafts grows by one message per
+        // autosave (four copies of one letter on the owner's mailbox).
+        // When the user edited the draft while this upload was in flight
+        // (`recorded` is false), the locator stays on the *previous* copy
+        // and the newer revision will upload again -- so the copy that
+        // must go is the one just appended, not the previous one. Either
+        // way best-effort: the upload itself succeeded, and a stray copy
+        // is corrected by the next sync rather than by retrying this one.
+        let stale = if recorded {
+            previous_uid.filter(|old| Some(*old) != remote_uid)
+        } else {
+            remote_uid
+        };
+        if let Some(uid) = stale {
+            let _ = self.inner.delete_draft(&drafts_folder, uid);
+        }
         Ok(())
     }
 }
@@ -328,6 +367,10 @@ impl MailSession for SendingSession {
 
     fn append_draft(&mut self, mailbox: &str, message: &[u8]) -> Result<Option<u32>, ApplyError> {
         self.inner.append_draft(mailbox, message)
+    }
+
+    fn delete_draft(&mut self, mailbox: &str, uid: u32) -> Result<(), ApplyError> {
+        self.inner.delete_draft(mailbox, uid)
     }
 
     fn discover_folders(
@@ -410,6 +453,10 @@ impl<L: RemoteLocator> MailSession for ImapMailProvider<L> {
         ImapMailProvider::mailbox(self)
             .append_message(mailbox, &["\\Draft"], message)
             .map_err(connect_err_to_apply)
+    }
+
+    fn delete_draft(&mut self, mailbox: &str, uid: u32) -> Result<(), ApplyError> {
+        ImapMailProvider::delete_draft_copy(self, mailbox, uid)
     }
 
     fn discover_folders(
@@ -591,6 +638,10 @@ impl<R: Reauthenticate<ImapMailProvider<Core>>> MailSession
 
     fn append_draft(&mut self, mailbox: &str, message: &[u8]) -> Result<Option<u32>, ApplyError> {
         self.inner_mut().append_draft(mailbox, message)
+    }
+
+    fn delete_draft(&mut self, mailbox: &str, uid: u32) -> Result<(), ApplyError> {
+        self.inner_mut().delete_draft(mailbox, uid)
     }
 
     fn discover_folders(
@@ -1251,6 +1302,192 @@ mod tests {
         );
     }
 
+    /// T-179: the wire has no "replace", so every autosave APPENDs a new
+    /// copy; the previous one has to go, or Drafts shows one letter per
+    /// keystroke pause (four copies of one letter on the owner's mailbox).
+    #[test]
+    fn resyncing_a_draft_replaces_its_server_copy_instead_of_adding_one() {
+        const DRAFTS_MAILBOX: &str = "Cloud/Drafts";
+        let (port, state) = spawn_fake_imap_server(
+            vec![("INBOX", Vec::new()), (DRAFTS_MAILBOX, Vec::new())],
+            true,
+        );
+        state
+            .lock()
+            .unwrap()
+            .tag_special_use(DRAFTS_MAILBOX, "\\Drafts");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mail.db");
+        Core::open(&db_path).unwrap();
+        seed_account_and_folder(&db_path, "acct", "acct:inbox");
+        let account = AccountId("acct".into());
+        let mut core = Core::open(&db_path).unwrap();
+        let mut discovery = connect_to_fake(port);
+        let listings = discovery.list_folders().unwrap();
+        drop(discovery);
+        core.sync_folders(&account, &discovered_folders(&listings))
+            .unwrap();
+        let mut session = SendingSession {
+            inner: Box::new(ImapMailProvider::new(
+                connect_to_fake(port),
+                Core::open(&db_path).unwrap(),
+            )),
+            outbox: Core::open(&db_path).unwrap(),
+            form: imap_form(port),
+            auth: SmtpAuth::Password,
+            secrets: Arc::new(MemorySecretStore::new()),
+            secret_key: SecretKey::password(account.as_str()),
+        };
+
+        core.set_now(1);
+        let draft = core
+            .save_draft(
+                &account,
+                None,
+                DraftContent {
+                    from: "writer@example.test".into(),
+                    subject: "Server copy".into(),
+                    body: "first private revision".into(),
+                    ..DraftContent::default()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            core.tick_for_account(&account, &mut session).unwrap(),
+            TickOutcome::Acked(_)
+        ));
+        let first_uid = core.get_draft(&account, &draft.id).unwrap().remote_uid;
+        assert!(first_uid.is_some());
+
+        core.set_now(2);
+        core.save_draft(
+            &account,
+            Some(&draft.id),
+            DraftContent {
+                from: "writer@example.test".into(),
+                subject: "Server copy".into(),
+                body: "second private revision".into(),
+                ..DraftContent::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            core.tick_for_account(&account, &mut session).unwrap(),
+            TickOutcome::Acked(_)
+        ));
+        let second_uid = core.get_draft(&account, &draft.id).unwrap().remote_uid;
+        assert!(second_uid.is_some() && second_uid != first_uid);
+
+        let state = state.lock().unwrap();
+        let server_drafts = state.mailboxes.get(DRAFTS_MAILBOX).unwrap();
+        assert_eq!(
+            server_drafts.len(),
+            1,
+            "one letter, one server copy: the previous revision is expunged"
+        );
+        assert_eq!(Some(server_drafts[0].uid), second_uid);
+    }
+
+    /// T-179: a sent letter leaves Drafts. The owner: "по-моему он ещё
+    /// создаёт какой-то лишний черновик после отправки" -- the draft's
+    /// server copy stayed in Drafts after the send, and locally the row
+    /// stayed too.
+    #[test]
+    fn sending_a_draft_removes_its_server_copy_and_the_local_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mail.db");
+        let account = AccountId("acct".into());
+        let mut core = Core::open(&db_path).unwrap();
+        seed_account_and_folder(&db_path, account.as_str(), "acct:inbox");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO folders (id, account_id, remote_id, name, kind) \
+             VALUES ('acct:sent', 'acct', 'Sent', 'Sent', 'sent'), \
+                    ('acct:drafts', 'acct', 'Drafts', 'Drafts', 'drafts')",
+            [],
+        )
+        .unwrap();
+        core.set_now(0);
+        let draft = core
+            .save_draft(
+                &account,
+                None,
+                DraftContent {
+                    from: "writer@example.test".into(),
+                    to: "recipient@example.test".into(),
+                    subject: "Leaves Drafts".into(),
+                    body: "Private message body.".into(),
+                    ..DraftContent::default()
+                },
+            )
+            .unwrap();
+        let revision: i64 = conn
+            .query_row(
+                "SELECT sync_revision FROM drafts WHERE id = ?1",
+                [draft.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(core
+            .mark_draft_remote_synced(&account, &draft.id, revision, Some(77))
+            .unwrap());
+        conn.execute(
+            "UPDATE operations SET status = 'cancelled' \
+             WHERE account_id = 'acct' AND op = 'sync_draft'",
+            [],
+        )
+        .unwrap();
+        let operation = core.queue_draft_send(&account, &draft.id).unwrap();
+
+        let (smtp_port, smtp_messages) = capture_one_smtp_message();
+        let secrets = Arc::new(MemorySecretStore::new());
+        secrets
+            .put(&SecretKey::password(account.as_str()), "test-password")
+            .unwrap();
+        let deletes = Arc::new(Mutex::new(Vec::new()));
+        let mut session = SendingSession {
+            inner: Box::new(SentAppendRecorder {
+                appends: Arc::new(Mutex::new(Vec::new())),
+                fail_first_append: false,
+                deletes: Arc::clone(&deletes),
+            }),
+            outbox: Core::open(&db_path).unwrap(),
+            form: MailboxForm {
+                email: "writer@example.test".into(),
+                imap_host: "127.0.0.1".into(),
+                imap_port: 0,
+                imap_security: MailSecurity::None,
+                smtp_host: "127.0.0.1".into(),
+                smtp_port,
+                smtp_security: MailSecurity::None,
+            },
+            auth: SmtpAuth::Password,
+            secrets,
+            secret_key: SecretKey::password(account.as_str()),
+        };
+        assert!(matches!(
+            core.tick_for_account(&account, &mut session).unwrap(),
+            TickOutcome::Acked(id) if id == operation
+        ));
+        smtp_messages
+            .recv_timeout(Duration::from_secs(2))
+            .expect("SMTP must receive the message");
+
+        assert_eq!(
+            *deletes.lock().unwrap(),
+            vec![("Drafts".to_string(), 77)],
+            "the Drafts copy the last sync recorded is removed after the send"
+        );
+        assert!(
+            core.get_draft(&account, &draft.id).is_err(),
+            "the sent letter is no draft any more"
+        );
+        assert!(
+            core.list_drafts(&account).unwrap().is_empty(),
+            "nothing is left for New message to restore"
+        );
+    }
+
     /// Records the raw message handed to IMAP APPEND and fails the first
     /// append deliberately. The failure happens after SMTP has accepted the
     /// message, which is the only state transition where retrying must start
@@ -1260,6 +1497,8 @@ mod tests {
     struct SentAppendRecorder {
         appends: SentAppends,
         fail_first_append: bool,
+        /// T-179: the Drafts copies the send asked to remove.
+        deletes: Arc<Mutex<Vec<(String, u32)>>>,
     }
 
     impl MailProvider for SentAppendRecorder {
@@ -1279,6 +1518,14 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn delete_draft(&mut self, mailbox: &str, uid: u32) -> Result<(), ApplyError> {
+            self.deletes
+                .lock()
+                .unwrap()
+                .push((mailbox.to_string(), uid));
+            Ok(())
         }
 
         fn sync_one_folder(
@@ -1420,6 +1667,7 @@ mod tests {
             inner: Box::new(SentAppendRecorder {
                 appends: Arc::clone(&appends),
                 fail_first_append: true,
+                deletes: Arc::new(Mutex::new(Vec::new())),
             }),
             outbox: Core::open(&db_path).unwrap(),
             form: MailboxForm {
@@ -1603,6 +1851,7 @@ mod tests {
             inner: Box::new(SentAppendRecorder {
                 appends: Arc::clone(&appends),
                 fail_first_append: false,
+                deletes: Arc::new(Mutex::new(Vec::new())),
             }),
             outbox: Core::open(&db_path).unwrap(),
             form: MailboxForm {

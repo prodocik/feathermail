@@ -12,6 +12,7 @@ use feathermail_service::AutoconfigOutcome;
 
 use crate::html_view::PreparedBody;
 use crate::nav::{PrefKey, SettingsPage};
+use crate::shell::MailtoDraft;
 
 /// T-156: the address one autoconfig lookup was started for, carried back
 /// with its answer so a reply for a mailbox the user has since retyped can
@@ -122,6 +123,8 @@ pub enum Msg {
     SetDensity(Density),
     SetUiScale(u8),
     ToggleAutostart,
+    /// T-178: register this client as the desktop's `mailto:` handler.
+    ClaimMailtoHandler,
     ToggleMcp,
     McpEnabledChanged {
         enabled: bool,
@@ -177,6 +180,10 @@ pub enum Msg {
     SetMarkRead(crate::nav::MarkReadMode),
     TogglePref(PrefKey),
     Compose,
+    /// T-178: a `mailto:` handed in by the desktop (`GApplication::open`,
+    /// see `main.rs`): open the composer with the draft filled in, in
+    /// the shell that is already running.
+    OpenMailto(MailtoDraft),
     CloseCompose,
     ComposeChanged,
     RecipientSuggestions {

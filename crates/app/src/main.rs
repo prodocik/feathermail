@@ -3,6 +3,8 @@
 //! carved-out paths documented in `shell.rs` (Undo plus Theme/Density
 //! settings).
 
+use gtk4::prelude::*;
+
 #[macro_use]
 mod bodylog;
 mod html_view;
@@ -37,75 +39,52 @@ pub(crate) fn register_icon_resources() {
     }
 }
 
+/// T-178: the door through which a `mailto:` reaches the shell from
+/// outside the component -- the `open` handler below has no sender of
+/// its own.
+static BROKER: relm4::MessageBroker<msg::Msg> = relm4::MessageBroker::new();
+
 fn main() {
     // T-067: the first startup milestone, taken before anything else this
     // process does, so the tap's own clock starts where the program does.
     shell::startup_mark("process");
     feathermail_security::init_tracing();
     let args = std::env::args().collect::<Vec<_>>();
-    let mailto = args.iter().skip(1).find_map(|arg| parse_mailto(arg));
-    let app = relm4::RelmApp::new("app.feathermail.FeatherMail");
+    // T-178: one instance, always. A `mailto:` on the command line is a
+    // GApplication `open`: when a shell is already running the desktop's
+    // launch is forwarded to it and this process exits at once, so the
+    // letter opens in the window the user already has rather than in a
+    // second copy of the whole client. Before this the mailto launch was
+    // NON_UNIQUE: a second instance with its own sync and its own window,
+    // and the composer it presented during `startup` ended up *under* the
+    // main window, which `activate` showed afterwards.
+    let app = relm4::RelmApp::new("app.feathermail.FeatherMail").with_broker(&BROKER);
+    // `RelmApp::new` is what initialises GTK; the application object it
+    // built is reached through `main_application` to add the flag and the
+    // handler (`from_app` with a fresh `gtk::Application` skips that init
+    // and `set_default_icon_name` below panics).
+    let gtk_app = relm4::main_application();
+    gtk_app.set_flags(gtk_app.flags() | gtk4::gio::ApplicationFlags::HANDLES_OPEN);
+    gtk_app.connect_open(|app, files, _hint| {
+        // The window first: a cold start through `open` never sees
+        // `activate`, and the composer has to land on top of a window that
+        // is already on screen.
+        app.activate();
+        for file in files {
+            if let Some(draft) = shell::parse_mailto(&file.uri()) {
+                BROKER.send(msg::Msg::OpenMailto(draft));
+            }
+        }
+    });
     // Same name as Icon= in the .desktop file and the hicolor mark, so the
     // window, alt-tab and the dock all resolve D1's icon.png rather than a
     // generic missing-icon tile when the theme has the app installed.
     gtk4::Window::set_default_icon_name("app.feathermail.FeatherMail");
-    if mailto.is_some() {
-        // A mailto activation must reach Compose even when the main unique
-        // instance is already running; the compose-only invocation remains
-        // independent and shares the same durable Core profile.
-        app.allow_multiple_instances(true);
-    }
-    app.with_args(vec![args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "feathermail".into())])
-        .run::<shell::App>(mailto);
-}
-
-fn parse_mailto(value: &str) -> Option<shell::MailtoDraft> {
-    let url = url::Url::parse(value).ok()?;
-    if url.scheme() != "mailto" {
-        return None;
-    }
-    let mut draft = shell::MailtoDraft {
-        to: url.path().to_string(),
-        ..Default::default()
-    };
-    for (key, value) in url.query_pairs() {
-        match key.as_ref().to_ascii_lowercase().as_str() {
-            "to" => append_address(&mut draft.to, &value),
-            "cc" => append_address(&mut draft.cc, &value),
-            "bcc" => append_address(&mut draft.bcc, &value),
-            "subject" => draft.subject = value.into_owned(),
-            "body" => draft.body = value.into_owned(),
-            _ => {}
-        }
-    }
-    Some(draft)
-}
-
-fn append_address(target: &mut String, address: &str) {
-    if !target.is_empty() && !address.is_empty() {
-        target.push_str(", ");
-    }
-    target.push_str(address);
+    app.with_args(args).run::<shell::App>(());
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn mailto_prefills_recipients_subject_and_body() {
-        let draft = parse_mailto(
-            "mailto:a@example.com?cc=b%40example.com&subject=Hello%20there&body=Hi%0Aall",
-        )
-        .unwrap();
-        assert_eq!(draft.to, "a@example.com");
-        assert_eq!(draft.cc, "b@example.com");
-        assert_eq!(draft.subject, "Hello there");
-        assert_eq!(draft.body, "Hi\nall");
-    }
     /// T-101: one hairline per seam, and it is the token's colour.
     ///
     /// The owner: "линии сепараторов слишком яркие в тёмной теме". Two
@@ -604,6 +583,34 @@ mod tests {
                 && main.contains("packaging/icons"),
             "the window must look up D1's mark by the same name, including \
              from the source tree when nothing is installed"
+        );
+    }
+
+    /// T-178: a `mailto:` launch is handed to the running shell, not
+    /// answered with a second one. `HANDLES_OPEN` turns the URI on the
+    /// command line into an `open` on the primary instance; a second
+    /// process that got here only forwards and exits. The old
+    /// `allow_multiple_instances` path opened a second client whose
+    /// composer sat under its own main window.
+    #[test]
+    fn a_mailto_launch_reaches_the_running_shell() {
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains("ApplicationFlags::HANDLES_OPEN") && main.contains("connect_open("),
+            "the mailto URI must arrive as a GApplication open"
+        );
+        assert!(
+            !main.contains(&["allow_multiple_", "instances(true)"].concat()),
+            "a mailto launch must not start a second instance"
+        );
+        let open = main.split_once("connect_open(").expect("open handler").1;
+        let open = &open[..open.find("});").unwrap()];
+        let activate = open.find("app.activate();").expect("the window is shown");
+        let send = open.find("Msg::OpenMailto(").expect("the draft is sent");
+        assert!(
+            activate < send,
+            "a cold start through open never sees activate, so the window \
+             has to be shown before the composer is asked for"
         );
     }
 

@@ -10,6 +10,7 @@
   <url type="homepage">https://github.com/prodocik/feathermail</url>
   <developer id="io.github.prodocik"><name>prodocik</name></developer>
   <releases>
+    <release version="0.4.1" date="2026-09-10" />
     <release version="0.4.0" date="2026-09-06" />
     <release version="0.3.0" date="2026-09-02" />
     <release version="0.2.0" date="2026-09-02" />

@@ -702,6 +702,77 @@ pub struct MailtoDraft {
     pub body: String,
 }
 
+/// The one reading of a `mailto:` URI, whether it arrived on the command
+/// line from the desktop (T-055) or as a click inside a letter (T-178).
+/// Anything that is not `mailto:` is `None`; a bare `mailto:` is an empty
+/// draft, which still opens the composer.
+pub fn parse_mailto(value: &str) -> Option<MailtoDraft> {
+    let url = url::Url::parse(value).ok()?;
+    if url.scheme() != "mailto" {
+        return None;
+    }
+    // GIO hands `mailto:a@example.com` back as `mailto:///a@example.com`
+    // once it has been through `GFile` (the `open` path of T-178), and
+    // the slashes are its, not the address's.
+    let mut draft = MailtoDraft {
+        to: url.path().trim_start_matches('/').to_string(),
+        ..Default::default()
+    };
+    for (key, value) in url.query_pairs() {
+        match key.as_ref().to_ascii_lowercase().as_str() {
+            "to" => append_address(&mut draft.to, &value),
+            "cc" => append_address(&mut draft.cc, &value),
+            "bcc" => append_address(&mut draft.bcc, &value),
+            "subject" => draft.subject = value.into_owned(),
+            "body" => draft.body = value.into_owned(),
+            _ => {}
+        }
+    }
+    Some(draft)
+}
+
+fn append_address(target: &mut String, address: &str) {
+    if !target.is_empty() && !address.is_empty() {
+        target.push_str(", ");
+    }
+    target.push_str(address);
+}
+
+/// The desktop entry every XDG registration names: the `.desktop` in
+/// `packaging/`, the autostart copy, and the `x-scheme-handler/mailto`
+/// claim (T-178) all point at the same id.
+const DESKTOP_ID: &str = "app.feathermail.FeatherMail.desktop";
+const MAILTO_HANDLER_TYPE: &str = "x-scheme-handler/mailto";
+
+/// T-178: what the desktop opens for `mailto:` right now. `None` when
+/// nothing is registered at all.
+fn mailto_handler_name() -> Option<String> {
+    gio::AppInfo::default_for_uri_scheme("mailto").map(|app| app.name().to_string())
+}
+
+/// T-178: whether `mailto:` already lands here. Compared by desktop id,
+/// not by name -- another client is free to call itself anything.
+fn mailto_handler_is_us() -> bool {
+    gio::AppInfo::default_for_uri_scheme("mailto")
+        .and_then(|app| app.id())
+        .is_some_and(|id| id == DESKTOP_ID)
+}
+
+/// T-178: register this client as the desktop's `mailto:` handler, the
+/// same write `xdg-mime default` performs (`mimeapps.list`). Fails when
+/// the desktop entry is not installed -- a cargo-run binary with no
+/// `.desktop` has nothing the desktop could launch. Looked up through
+/// `AppInfo::all` because the gio binding in use ships no
+/// `DesktopAppInfo`.
+fn claim_mailto_handler() -> Result<(), String> {
+    let app = gio::AppInfo::all()
+        .into_iter()
+        .find(|app| app.id().is_some_and(|id| id == DESKTOP_ID))
+        .ok_or_else(|| "Feather Mail’s desktop entry isn’t installed".to_string())?;
+    app.set_as_default_for_type(MAILTO_HANDLER_TYPE)
+        .map_err(|err| err.message().to_string())
+}
+
 /// T-080: what the reading pane knows about the selected thread's message
 /// body right now. A plain `Option<Vec<u8>>` cannot tell "still loading"
 /// apart from "fetched, and it really is empty" -- exactly the ambiguity
@@ -4692,6 +4763,22 @@ impl App {
                     self.launch_on_startup,
                     Msg::ToggleAutostart,
                 );
+                // T-178: the desktop's `mailto:` handler is read from the
+                // desktop every time the page is drawn, not remembered in
+                // settings -- the desktop is the only source of truth and
+                // the user may change it elsewhere.
+                if mailto_handler_is_us() {
+                    setting_text(&self.settings_pane, "Default email app", "Feather Mail");
+                } else {
+                    setting_action(
+                        &self.settings_pane,
+                        sender,
+                        "Default email app",
+                        &mailto_handler_name().unwrap_or_else(|| "None".to_string()),
+                        "Make default",
+                        Msg::ClaimMailtoHandler,
+                    );
+                }
                 setting_text(
                     &self.settings_pane,
                     "Default account",
@@ -5839,19 +5926,31 @@ impl App {
     /// the honest one: the download survives restarts and is the reason
     /// the app "постоянно качает".
     fn shows_sync_progress(&self) -> bool {
-        self.sync_in_progress() || self.sync_progress.is_some()
+        self.sync_in_progress() || self.sync_progress.is_some() || self.is_sending()
+    }
+
+    /// T-179: a letter is on its way -- queued by `Msg::Send`, not yet
+    /// `Acked`/`Failed` by the worker. The owner asked for the strip that
+    /// shows "Fetching mail…" to show the send too, so a click on Send is
+    /// answered on screen rather than by silence until the toast.
+    fn is_sending(&self) -> bool {
+        !self.pending_send_ops.is_empty()
     }
 
     /// T-132: the line above the bar. The per cent is only claimed when a
     /// backfill window actually gives one -- an ordinary pass says it is
     /// working and nothing more, rather than inventing a number.
     fn sync_progress_text(&self) -> String {
-        sync_progress_caption(self.sync_progress)
+        activity_caption(self.is_sending(), self.sync_progress)
     }
 
     /// T-132: what the bar is filled to, `None` when there is no fraction
     /// to show; ordinary active passes use an indeterminate activity bar.
     fn sync_progress_fraction(&self) -> Option<f64> {
+        if self.is_sending() {
+            // A send has no per cent to claim; the bar pulses.
+            return None;
+        }
         self.sync_progress.map(|progress| progress.fraction())
     }
 
@@ -6600,6 +6699,40 @@ impl App {
                 email: String::new(),
                 status: AccountStatus::Offline,
             })
+    }
+
+    /// T-178: open a new letter from a `mailto:` draft. The one door for
+    /// both the desktop launch (`init`) and a click on an address inside a
+    /// letter (`Msg::HtmlLinkActivated`). The letter is written from the
+    /// mailbox on screen, the same rule as `Msg::Compose`: without
+    /// `compose_account` the From field showed the placeholder's empty
+    /// address on every mailto launch.
+    fn open_mailto_compose(&mut self, mailto: MailtoDraft, sender: &ComponentSender<Self>) {
+        if self.compose.is_visible() {
+            // A letter is already being written. A second mailto from the
+            // desktop must not overwrite it; the one on screen is shown
+            // instead and the new address is left to the user.
+            self.compose.present();
+            self.show_toast("Finish or discard the open letter first", sender);
+            return;
+        }
+        self.compose_kind = ComposeKind::New;
+        self.compose_thread_id = None;
+        self.compose_message_id = None;
+        self.compose_account = self.current_account.clone();
+        self.present_compose(ComposeKind::New, None, sender);
+        // `present_compose` may have restored the latest unsent draft;
+        // the address that was clicked is a new letter, not that one.
+        self.ignore_compose_changes.set(true);
+        self.compose_draft_id = None;
+        self.compose_attachments.clear();
+        self.compose_to.set_text(&mailto.to);
+        self.compose_cc.set_text(&mailto.cc);
+        self.compose_bcc.set_text(&mailto.bcc);
+        self.compose_subject.set_text(&mailto.subject);
+        self.compose_body.buffer().set_text(&mailto.body);
+        self.ignore_compose_changes.set(false);
+        self.compose_dirty = true;
     }
 
     /// Populate the native compose window entirely from local state. New
@@ -8395,6 +8528,17 @@ fn sync_progress_caption(progress: Option<SyncProgress>) -> String {
     }
 }
 
+/// T-179: the strip's caption with a send in flight. The send wins over a
+/// backfill's per cent: it is the thing the user just did, and the
+/// backfill will still be there when the letter is away.
+fn activity_caption(sending: bool, progress: Option<SyncProgress>) -> String {
+    if sending {
+        "Sending…".to_string()
+    } else {
+        sync_progress_caption(progress)
+    }
+}
+
 /// T-132: how often the sidebar's bar asks the reader handle where the
 /// backfill has got. A backfill batch is thousands of headers over the
 /// wire, so a second and a half is far finer than the thing it measures
@@ -9271,9 +9415,7 @@ fn autostart_path() -> Result<PathBuf, std::io::Error> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "config directory"))?;
-    Ok(config
-        .join("autostart")
-        .join("app.feathermail.FeatherMail.desktop"))
+    Ok(config.join("autostart").join(DESKTOP_ID))
 }
 
 fn set_autostart(enabled: bool) -> Result<(), std::io::Error> {
@@ -10427,6 +10569,40 @@ fn setting_text(pane: &gtk::Box, label: &str, value: &str) {
     val.set_xalign(1.0);
     row.append(&name);
     row.append(&val);
+    pane.append(&row);
+}
+
+/// A read-only value with one action beside it: "Default email app ·
+/// Thunderbird · [Make default]" (T-178). The button is a pill like the
+/// Diagnostics actions, and the row reads the same as `setting_text`.
+fn setting_action(
+    pane: &gtk::Box,
+    sender: &ComponentSender<App>,
+    label: &str,
+    value: &str,
+    action: &str,
+    message: Msg,
+) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("setting-row");
+    let name = gtk::Label::new(Some(label));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    let val = gtk::Label::new(Some(value));
+    val.add_css_class("setting-value");
+    val.set_xalign(1.0);
+    let btn = gtk::Button::with_label(action);
+    btn.add_css_class("ghost");
+    btn.add_css_class("pill");
+    btn.set_valign(gtk::Align::Center);
+    btn.update_property(&[gtk::accessible::Property::Label(&format!(
+        "{action}: {label}"
+    ))]);
+    let tx = sender.input_sender().clone();
+    btn.connect_clicked(move |_| tx.emit(message.clone()));
+    row.append(&name);
+    row.append(&val);
+    row.append(&btn);
     pane.append(&row);
 }
 
@@ -12194,7 +12370,7 @@ fn build_settings() -> SettingsOverlay {
 
 #[relm4::component(pub)]
 impl SimpleComponent for App {
-    type Init = Option<MailtoDraft>;
+    type Init = ();
     type Input = Msg;
     type Output = ();
 
@@ -14681,19 +14857,6 @@ impl SimpleComponent for App {
         ) {
             install_pointer_probe(&model.window, path);
         }
-        let opened_from_mailto = _init.is_some();
-        if let Some(mailto) = _init {
-            model.present_compose(ComposeKind::New, None, &sender);
-            model.ignore_compose_changes.set(true);
-            model.compose_draft_id = None;
-            model.compose_to.set_text(&mailto.to);
-            model.compose_cc.set_text(&mailto.cc);
-            model.compose_bcc.set_text(&mailto.bcc);
-            model.compose_subject.set_text(&mailto.subject);
-            model.compose_body.buffer().set_text(&mailto.body);
-            model.ignore_compose_changes.set(false);
-            model.compose_dirty = true;
-        }
         // T-132: a backfill that was interrupted by the last quit is
         // already outstanding before any pass starts, so the bar has to be
         // able to appear on the first frame rather than when the worker
@@ -14706,10 +14869,10 @@ impl SimpleComponent for App {
         // corner, and the first Space a keyboard user pressed opened a
         // create-folder popover instead of reading their mail. The list is
         // where every other focus path returns to; it is where the window
-        // starts too.
-        if !opened_from_mailto {
-            parts.model.focus_inbox_list();
-        }
+        // starts too. A mailto launch is not an exception any more: since
+        // T-178 the draft arrives as `Msg::OpenMailto` after the window is
+        // shown, and the modal composer takes the focus then.
+        parts.model.focus_inbox_list();
         #[cfg(debug_assertions)]
         report_gtk_budget_overrun("App::init", init_started.elapsed());
         startup_mark("init_done");
@@ -15092,6 +15255,13 @@ impl SimpleComponent for App {
                     Err(_) => self.show_toast("Couldn’t update startup settings", &sender),
                 }
             }
+            Msg::ClaimMailtoHandler => match claim_mailto_handler() {
+                Ok(()) => {
+                    self.show_toast("Feather Mail is now your default email app", &sender);
+                    self.refill_settings(&sender);
+                }
+                Err(_) => self.show_toast("Couldn’t set the default email app", &sender),
+            },
             Msg::ToggleMcp => {
                 if self.mcp_toggle_inflight {
                     return;
@@ -15339,6 +15509,13 @@ impl SimpleComponent for App {
                     }
                 }
                 self.refill_settings(&sender);
+            }
+            Msg::OpenMailto(draft) => {
+                // T-178: the desktop handed us an address. The window may
+                // be on another workspace or behind everything: bring it
+                // first, so the composer lands on top of it.
+                self.window.present();
+                self.open_mailto_compose(draft, &sender);
             }
             Msg::Compose if inbox => {
                 self.compose_kind = ComposeKind::New;
@@ -16359,6 +16536,12 @@ impl SimpleComponent for App {
                 LinkDecision::Refuse => self.show_toast(refuse_link_toast(&uri), &sender),
                 LinkDecision::Open => self.open_external_uri(&uri),
                 LinkDecision::Confirm => self.confirm_external_uri(&uri, &sender),
+                // T-178: an address is written to here, never handed to
+                // the desktop's mail handler.
+                LinkDecision::Compose => match parse_mailto(&uri) {
+                    Some(draft) => self.open_mailto_compose(draft, &sender),
+                    None => self.show_toast("Couldn’t read that address", &sender),
+                },
             },
             Msg::HtmlLinkOpenConfirmed(uri) => self.open_external_uri(&uri),
             Msg::Sync(event) => self.handle_sync_event(event, &sender),
@@ -21826,16 +22009,24 @@ mod tests {
     /// button: the window came up with a focus ring around a `+` in the
     /// corner, and the first Space a keyboard user pressed opened a
     /// create-folder popover instead of reading their mail. A mailto launch
-    /// is the one exception -- there the composer is what was asked for.
+    /// is no exception since T-178: its composer arrives after the window
+    /// is shown and, being modal, takes the focus then.
     #[test]
     fn the_shell_opens_with_the_message_list_focused() {
         let src = include_str!("shell.rs");
         let init = extract_brace_body(src, "fn init(");
         assert!(
-            init.contains(&joined(&["if !opened_", "from_mailto {"]))
-                && init.contains(&joined(&["parts.model.focus_", "inbox_list();"])),
-            "the window must start with the focus in the list, except when a \
-             mailto launch opened the composer"
+            init.contains(&joined(&["parts.model.focus_", "inbox_list();"])),
+            "the window must start with the focus in the list"
+        );
+        // `extract_brace_body` runs on to the end of the impl block, so
+        // `init` here is cut at the next method.
+        let init = &init[..init.find("fn update(").unwrap_or(init.len())];
+        assert!(
+            !init.contains(&joined(&["open_mailto_", "compose("])),
+            "the mailto draft is Msg::OpenMailto after the window is shown, \
+             not part of init: a composer presented during startup ends up \
+             under the main window that activate shows afterwards"
         );
     }
 
@@ -22619,6 +22810,38 @@ mod tests {
                 total: 1000
             })),
             "Fetching mail… 62%"
+        );
+    }
+
+    /// T-179: while a letter is on its way the strip says so, ahead of
+    /// any backfill per cent; once nothing is being sent the caption is
+    /// the sync one again.
+    #[test]
+    fn the_strip_says_sending_while_a_letter_is_on_its_way() {
+        assert_eq!(activity_caption(true, None), "Sending…");
+        assert_eq!(
+            activity_caption(
+                true,
+                Some(SyncProgress {
+                    done: 620,
+                    total: 1000
+                })
+            ),
+            "Sending…"
+        );
+        assert_eq!(activity_caption(false, None), "Fetching mail…");
+        let src = include_str!("shell.rs");
+        let shows = extract_brace_body(src, "fn shows_sync_progress(&self) -> bool {");
+        let shows = &shows[..shows.find("fn is_sending").unwrap_or(shows.len())];
+        assert!(
+            shows.contains("self.is_sending()"),
+            "the strip must appear for a send, not only for a fetch"
+        );
+        let fraction = extract_brace_body(src, "fn sync_progress_fraction(&self) -> Option<f64> {");
+        let fraction = &fraction[..fraction.find("fn ").unwrap_or(fraction.len())];
+        assert!(
+            fraction.contains("if self.is_sending()") && fraction.contains("return None;"),
+            "a send has no per cent: the bar pulses"
         );
     }
 
@@ -25365,7 +25588,7 @@ mod tests {
         relm4::main_application()
             .register(None::<&gtk::gio::Cancellable>)
             .unwrap();
-        let controller = App::builder().launch(None).detach();
+        let controller = App::builder().launch(()).detach();
         controller.widget().present();
         let context = glib::MainContext::default();
         let pump = |ms| {
@@ -27321,6 +27544,118 @@ mod tests {
             removal.contains("letsecrets=self.secrets.clone();")
                 && removal.contains("secrets.connect()"),
             "the store is handed to the writer, which connects there"
+        );
+    }
+
+    /// T-178: the same `mailto:` reading for a desktop launch and a click.
+    #[test]
+    fn mailto_prefills_recipients_subject_and_body() {
+        let draft = parse_mailto(
+            "mailto:a@example.com?cc=b%40example.com&subject=Hello%20there&body=Hi%0Aall",
+        )
+        .unwrap();
+        assert_eq!(draft.to, "a@example.com");
+        assert_eq!(draft.cc, "b@example.com");
+        assert_eq!(draft.subject, "Hello there");
+        assert_eq!(draft.body, "Hi\nall");
+        assert_eq!(
+            parse_mailto("mailto:a@example.com?to=c%40example.com")
+                .unwrap()
+                .to,
+            "a@example.com, c@example.com"
+        );
+        assert_eq!(
+            parse_mailto("mailto:///a@example.com?subject=Hi")
+                .unwrap()
+                .to,
+            "a@example.com",
+            "GFile normalises the URI with slashes the address never had"
+        );
+        assert_eq!(parse_mailto("https://example.com"), None);
+        assert_eq!(parse_mailto("not a uri"), None);
+        assert_eq!(parse_mailto("mailto:"), Some(MailtoDraft::default()));
+    }
+
+    /// T-178: an address clicked inside a letter opens this client's
+    /// composer, and the desktop launch takes the same door. The owner:
+    /// «при нажатии на почтовый адрес не открывается наше приложение на
+    /// экране создания нового сообщения с заполненным адресом от кого и
+    /// кому». The From half was `compose_account` staying `None` on the
+    /// mailto path, so `present_compose` painted the placeholder's empty
+    /// address; the To half was `mailto:` leaving for the desktop handler.
+    #[test]
+    fn a_mailto_click_and_launch_share_one_composer_door() {
+        let src = include_str!("shell.rs");
+        let update = extract_brace_body(src, "fn update(&mut self, msg: Self::Input,");
+        let launch = update
+            .split_once(&joined(&["Msg::Open", "Mailto(draft) =>"]))
+            .expect("the desktop door")
+            .1;
+        let launch = &launch[..launch.find("Msg::Compose if inbox").unwrap()];
+        let shown = launch
+            .find("self.window.present();")
+            .expect("the window is brought first");
+        let composed = launch
+            .find(&joined(&["self.open_mailto_", "compose(draft, &sender)"]))
+            .expect("the desktop launch goes through open_mailto_compose");
+        assert!(
+            shown < composed,
+            "the composer lands on top of a shown window"
+        );
+        let link = update
+            .split_once(&joined(&["Msg::HtmlLink", "Activated(uri) =>"]))
+            .expect("the link door")
+            .1;
+        let link = &link[..link.find("Msg::HtmlLinkOpenConfirmed").unwrap()];
+        assert!(
+            link.contains(&joined(&[
+                "LinkDecision::",
+                "Compose => match parse_mailto(&uri)"
+            ])) && link.contains(&joined(&["self.open_mailto_", "compose(draft, &sender)"])),
+            "a mailto click composes here instead of leaving for the desktop"
+        );
+        let door = extract_brace_body(
+            src,
+            "fn open_mailto_compose(&mut self, mailto: MailtoDraft, sender: &ComponentSender<Self>) {",
+        );
+        let account = door
+            .find(&joined(&[
+                "self.compose_account = self.current_",
+                "account.clone();",
+            ]))
+            .expect("the letter is written from the mailbox on screen");
+        let present = door
+            .find(&joined(&[
+                "self.present_",
+                "compose(ComposeKind::New, None, sender);",
+            ]))
+            .expect("the composer is presented");
+        assert!(
+            account < present,
+            "From is read by present_compose, so the account has to be chosen first"
+        );
+        assert!(
+            door.contains(&joined(&["self.compose_to.set_", "text(&mailto.to);"])),
+            "To is the clicked address"
+        );
+        assert!(
+            door.contains("if self.compose.is_visible() {") && door.contains("return;"),
+            "a letter already being written is never overwritten by a mailto"
+        );
+    }
+
+    /// T-178: the desktop entry the mailto claim names is the one shipped
+    /// in `packaging/`, so `set_as_default_for_type` and the installed
+    /// launcher agree on the id.
+    #[test]
+    fn the_mailto_claim_names_the_shipped_desktop_entry() {
+        assert_eq!(DESKTOP_ID, "app.feathermail.FeatherMail.desktop");
+        assert_eq!(MAILTO_HANDLER_TYPE, "x-scheme-handler/mailto");
+        let desktop = include_str!("../../../packaging/app.feathermail.FeatherMail.desktop");
+        assert!(
+            desktop.contains("MimeType=x-scheme-handler/mailto;")
+                && desktop.contains("Exec=feathermail %u"),
+            "the launcher must accept the mailto URI the desktop hands it"
         );
     }
 }

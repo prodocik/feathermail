@@ -5,7 +5,7 @@ use std::str::FromStr;
 use feathermail_core::{ApplyError, Draft, MailSecurity, MailboxForm, OutboxMessage};
 use lettre::address::Envelope;
 use lettre::message::{
-    header::{ContentType, To},
+    header::{self, ContentType, To},
     Attachment, Mailbox, MultiPart, SinglePart,
 };
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
@@ -64,7 +64,18 @@ pub fn build_outbox_message(outgoing: &OutboxMessage) -> Result<Message, ApplyEr
         builder = builder.references(ids.clone());
     }
     let message = if outgoing.attachments.is_empty() {
+        // T-180: `body()` picks the transfer encoding (base64 for anything
+        // beyond ASCII) but sets no `Content-Type` at all, and RFC 2045's
+        // default for a missing one is `text/plain; charset=us-ascii` --
+        // so a Cyrillic letter reached its reader as base64-decoded bytes
+        // shown in Latin-1 («Ð¯ Ð¿Ñ…»). `MIME-Version` goes with it: RFC
+        // 2045 makes `Content-Type` meaningful only under it, and `body()`
+        // adds neither. The multipart branch below never had this bug:
+        // `multipart()` sets `MIME-Version` and `SinglePart::plain` names
+        // `charset=utf-8` itself.
         builder
+            .header(header::MIME_VERSION_1_0)
+            .header(ContentType::TEXT_PLAIN)
             .body(outgoing.body.clone())
             .map_err(|_| ApplyError::Unsupported)?
     } else {
@@ -119,6 +130,10 @@ pub fn build_draft_message(draft: &Draft) -> Result<Message, ApplyError> {
         // A draft is server-side editable state, not an SMTP delivery. Keep
         // Bcc so reopening it does not silently discard a recipient.
         .keep_bcc()
+        // T-180: same `charset=utf-8` declaration as the outgoing letter;
+        // a server-side draft is read back by other clients too.
+        .header(header::MIME_VERSION_1_0)
+        .header(ContentType::TEXT_PLAIN)
         .body(draft.body.clone())
         .map_err(|_| ApplyError::Unsupported)?;
     if needs_placeholder_recipient {
@@ -325,6 +340,61 @@ mod tests {
             "sending the largest attachment Core accepts must stay under D4's \
              350 MB ceiling; peaked at {} MiB",
             after_format / (1024 * 1024)
+        );
+    }
+
+    /// T-180: the owner's reply to a support desk came back quoted as
+    /// «Ð¯ Ð¿ÑÐ°Ð²Ð¸Ð»ÑÐ½Ð¾…» -- UTF-8 bytes read as Latin-1, because the
+    /// letter carried `Content-Transfer-Encoding: base64` and no
+    /// `Content-Type` at all. The header must name the charset, and the
+    /// body must still round-trip to the text that was typed.
+    #[test]
+    fn a_cyrillic_letter_declares_utf8_and_round_trips() {
+        let mut message = outgoing();
+        message.subject = "Re: [VKS-240000] upload key".into();
+        message.body = "Я правильно понял, что если билд будет загружен?\n".into();
+        let raw = String::from_utf8(build_outbox_message(&message).unwrap().formatted()).unwrap();
+        assert!(
+            raw.contains("Content-Type: text/plain; charset=utf-8"),
+            "the letter must name its charset: {raw}"
+        );
+        assert!(raw.contains("MIME-Version: 1.0"), "{raw}");
+        let body = raw
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("headers end with a blank line")
+            .lines()
+            .collect::<String>();
+        let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
+            .expect("the body is base64 on the wire");
+        assert_eq!(
+            String::from_utf8(decoded).unwrap(),
+            "Я правильно понял, что если билд будет загружен?\r\n"
+        );
+    }
+
+    /// T-180: the copy that goes to the server's Drafts folder names its
+    /// charset too, so another client opening it does not see Latin-1.
+    #[test]
+    fn a_server_draft_declares_utf8() {
+        let draft = Draft {
+            id: DraftId("d1".into()),
+            account_id: AccountId("john".into()),
+            thread_id: None,
+            in_reply_to: None,
+            from: "John <john@example.com>".into(),
+            to: String::new(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Черновик".into(),
+            body: "Ещё не дописано".into(),
+            updated_at: 1,
+            remote_uid: None,
+        };
+        let raw = String::from_utf8(build_draft_message(&draft).unwrap().formatted()).unwrap();
+        assert!(
+            raw.contains("Content-Type: text/plain; charset=utf-8"),
+            "{raw}"
         );
     }
 
