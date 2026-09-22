@@ -1,12 +1,14 @@
-//! Plain text out of an HTML body, for the search index (T-096).
+//! Plain text out of an HTML body: search index (T-096) and inbox-card
+//! previews (T-182).
 //!
 //! This is **not** a display renderer and must never be used as one — the
 //! only renderer allowed to show a message is the WebKitGTK widget in
 //! `crates/app/src/html_view.rs`, and the only thing safe to hand it is a
-//! [`crate::SanitizedHtml`]. What this module produces is index fodder:
-//! the words a message says, whitespace-collapsed onto one line, bound as
-//! a SQL parameter into the `body` column of `messages_fts` and read back
-//! only by FTS5's tokenizer.
+//! [`crate::SanitizedHtml`]. What this module produces is the words a
+//! reader sees, whitespace-collapsed onto one line. Search binds that
+//! into `messages_fts`; the list card stores a bounded prefix as
+//! `messages.snippet`. Neither path may surface CSS, scripts, titles or
+//! leftover markup.
 //!
 //! Why it exists: until now an HTML-only message (no `text/plain`
 //! alternative) was indexed with an empty body, so it was findable by
@@ -36,38 +38,57 @@ use html5ever::tokenizer::{
     BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 
-use crate::sanitize::DEFAULT_MAX_INPUT_BYTES;
+use crate::sanitize::{sanitize, SanitizeOptions, DEFAULT_MAX_INPUT_BYTES};
 use crate::UnsanitizedHtml;
 
 /// The words an HTML body says, collapsed onto a single space-separated
-/// line, for the search index. Never panics and never returns an error:
-/// the tokenizer tolerates any byte sequence, and everything this module
-/// does with the tokens is pushing characters into a `String`.
+/// line. Never panics and never returns an error: the tokenizer tolerates
+/// any byte sequence, and everything this module does with the tokens is
+/// pushing characters into a `String`.
 ///
 /// Input larger than [`DEFAULT_MAX_INPUT_BYTES`] returns an empty string
 /// rather than a truncated one, for the same reason [`crate::sanitize`]
 /// refuses it: a body the renderer will not show has no display-side
-/// counterpart for the index to be honest against, and refusing is a flat
-/// length check that a hostile giant body cannot turn into CPU. Such a
-/// message stays findable by sender, subject, labels and attachment names.
+/// counterpart, and refusing is a flat length check that a hostile giant
+/// body cannot turn into CPU.
 ///
 /// D14: the returned `String` is message content. It must never be logged,
-/// `Debug`-printed, or put in an error message — it has exactly one
-/// destination, and that destination is a bound SQL parameter.
-pub fn text_for_search(html: &UnsanitizedHtml) -> String {
-    let raw = html.as_unsanitized_str();
-    if raw.len() > DEFAULT_MAX_INPUT_BYTES {
+/// `Debug`-printed, or put in an error message.
+pub fn visible_text(html: &str) -> String {
+    if html.len() > DEFAULT_MAX_INPUT_BYTES {
         return String::new();
     }
 
     let tokenizer = Tokenizer::new(TextSink::default(), TokenizerOpts::default());
     let input = BufferQueue::default();
-    input.push_back(StrTendril::from_slice(raw));
+    input.push_back(StrTendril::from_slice(html));
     // The sink never asks for a script to run, so one `feed` consumes the
     // whole buffer; `end` flushes whatever the tokenizer was still holding.
     let _ = tokenizer.feed(&input);
     tokenizer.end();
     tokenizer.sink.out.into_inner()
+}
+
+/// [`visible_text`] after the HTML security boundary. Inbox cards must
+/// go through this and not the unsanitized extractor: T-120's hidden
+/// preheader pass lives in [`sanitize`], and T-144 keeps `<style>` blocks
+/// that a character-wise tag stripper would dump into the preview.
+pub fn visible_text_sanitized(html: &str) -> String {
+    if html.len() > DEFAULT_MAX_INPUT_BYTES {
+        return String::new();
+    }
+    let wrapped = UnsanitizedHtml::new(html.to_owned());
+    let (sanitized, _) = sanitize(&wrapped, &SanitizeOptions::default());
+    visible_text(sanitized.as_sanitized_str())
+}
+
+/// The words an HTML body says, for the search index (T-096).
+///
+/// D14: the returned `String` is message content. It must never be logged,
+/// `Debug`-printed, or put in an error message — search binds it as a SQL
+/// parameter and nowhere else.
+pub fn text_for_search(html: &UnsanitizedHtml) -> String {
+    visible_text(html.as_unsanitized_str())
 }
 
 /// Elements whose content is text but not *message* text: markup a reader
@@ -271,6 +292,20 @@ mod tests {
         assert!(!out.contains("font-family"));
         assert!(!out.contains("Helvetica"));
         assert!(!out.contains("tracker"));
+    }
+
+    /// T-182: T-144 keeps a safe `<style>` block in the sanitized HTML so
+    /// the reading pane can use it. The card still must not quote the CSS.
+    #[test]
+    fn a_stylesheet_kept_by_the_sanitizer_is_still_not_visible_text() {
+        let out = super::visible_text_sanitized(concat!(
+            "<style>.wrapper { font-family: Helvetica; color: #333; margin: 0 }</style>",
+            "<p>Invoice attached</p>",
+        ));
+        assert_eq!(out, "Invoice attached");
+        assert!(!out.contains("font-family"));
+        assert!(!out.contains("Helvetica"));
+        assert!(!out.contains("margin"));
     }
 
     #[test]

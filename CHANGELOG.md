@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.2 — 2026-09-22
+
+New mail arrives within seconds, the app no longer crashes or slows down after running for a long time, and message cards show readable text.
+
+### Interface
+
+- Message cards in the list show the words of the letter instead of raw CSS or HTML from newsletters. Cards already stored with markup are repaired from the cached message body.
+- Scrolling the message list with the mouse wheel no longer draws a gray line and shadow above the refresh bubble.
+- Switching folders or clicking the folder that is already open no longer reloads pages and message bodies that have not changed.
+
+### Fixes
+
+- Every account now keeps its own IMAP IDLE connection to the Inbox, so new mail shows up as soon as the server announces it. Before this, each mailbox was checked only about every two and a half minutes.
+- Fixed a crash after long sessions with notification sounds. Each sound played opened new system handles until the app ran out of them.
+- Fixed memory growth that made the window sluggish over time. Message rows, folder menus and the Move picker are now released after use.
+
 ## 0.4.1 — 2026-09-10
 
 Clicking an email address now composes in Feather Mail, sending shows its progress, and letters in non-Latin scripts arrive readable.

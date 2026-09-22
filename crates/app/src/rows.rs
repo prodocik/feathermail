@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use feathermail_core::{format_clock, Importance, ListRow, Thread};
@@ -58,6 +58,9 @@ pub struct MailRowWidgets {
     quick_star: gtk::Button,
     id: Rc<RefCell<String>>,
     sender_slot: Rc<RefCell<Option<Sender<Msg>>>>,
+    /// T-184: set once the row has been in a window, so `LIVE_ROWS` can tell
+    /// a disposed row from one GTK has built but not placed yet.
+    shown: Rc<Cell<bool>>,
 }
 
 impl RelmListItem for MailRow {
@@ -294,7 +297,9 @@ impl RelmListItem for MailRow {
 
         let motion = gtk::EventControllerMotion::new();
         {
-            let hover_on = overlay.clone();
+            // T-184: weak -- the controller belongs to this very overlay, and
+            // a strong capture kept every row ever built alive.
+            let hover_on = overlay.downgrade();
             let quick_on = quick_actions.clone();
             let star_on = star.clone();
             motion.connect_enter(move |_, _, _| {
@@ -307,7 +312,9 @@ impl RelmListItem for MailRow {
                 // timestamp fade out and put nothing in its place -- the
                 // pointer suite could press the buttons because pressing
                 // goes by `can_target`, not by what is on screen.
-                hover_on.add_css_class("quick-on");
+                if let Some(hover_on) = hover_on.upgrade() {
+                    hover_on.add_css_class("quick-on");
+                }
                 quick_on.set_visible(true);
                 quick_on.set_can_target(true);
                 // T-099: the plate is opaque and lands on top of the star.
@@ -328,11 +335,13 @@ impl RelmListItem for MailRow {
             });
         }
         {
-            let hover_off = overlay.clone();
+            let hover_off = overlay.downgrade();
             let quick_off = quick_actions.clone();
             let star_off = star.clone();
             motion.connect_leave(move |_| {
-                hover_off.remove_css_class("quick-on");
+                if let Some(hover_off) = hover_off.upgrade() {
+                    hover_off.remove_css_class("quick-on");
+                }
                 quick_off.set_visible(false);
                 quick_off.set_can_target(false);
                 star_off.set_visible(true);
@@ -404,12 +413,16 @@ impl RelmListItem for MailRow {
         {
             let id_ctx = id.clone();
             let sender_ctx = sender_slot.clone();
-            let thread_ctx = thread.clone();
+            // T-184: weak, same cycle as the hover watch above.
+            let thread_ctx = thread.downgrade();
             context.connect_released(move |_, _, x, y| {
                 let id = id_ctx.borrow().clone();
                 if id.is_empty() {
                     return;
                 }
+                let Some(thread_ctx) = thread_ctx.upgrade() else {
+                    return;
+                };
                 let Some(point) = context_menu_point(&thread_ctx, x, y) else {
                     return;
                 };
@@ -433,6 +446,12 @@ impl RelmListItem for MailRow {
             }
         });
 
+        let shown = Rc::new(Cell::new(false));
+        {
+            let shown = Rc::clone(&shown);
+            root.connect_realize(move |_| shown.set(true));
+        }
+
         let widgets = MailRowWidgets {
             header,
             thread,
@@ -449,11 +468,19 @@ impl RelmListItem for MailRow {
             quick_star,
             id,
             sender_slot,
+            shown,
         };
         // T-099: hand the live-repaint path a handle on this row. See
         // `repaint_live_row` for why a snippet landing must not go through
         // the model.
-        LIVE_ROWS.with(|rows| rows.borrow_mut().push(widgets.clone()));
+        // T-184: rows the list has thrown away are let go here. A folder
+        // switch or a sync refresh replaces the whole store, GTK disposes
+        // those rows, and a strong handle kept each one alive for good.
+        LIVE_ROWS.with(|rows| {
+            let mut rows = rows.borrow_mut();
+            rows.retain(|w| !w.shown.get() || w.thread.root().is_some());
+            rows.push(widgets.clone());
+        });
         (root, widgets)
     }
 
@@ -494,10 +521,12 @@ thread_local! {
     ///
     /// The entries are handles -- GTK widgets and the `Rc` slots they share
     /// with the live row -- so an entry always reflects what its row was last
-    /// bound to. The list holds no more than GTK's recycling pool ever
-    /// creates, which is the number of rows that fit on screen plus a few, so
-    /// it is not pruned: dropping an entry would only cost the row its
-    /// in-place repaint the next time it is recycled into view.
+    /// bound to. T-184: it used to be never pruned, on the belief that GTK
+    /// only builds a screenful of rows and recycles them. It does not: every
+    /// store replacement disposes the rows and builds new ones, and this list
+    /// kept all of them. Entries no longer in a window are dropped whenever a
+    /// row is built; dropping one only costs the row its in-place repaint the
+    /// next time it is recycled into view.
     static LIVE_ROWS: RefCell<Vec<MailRowWidgets>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1001,13 +1030,13 @@ mod tests {
             "fn setup(_item: &gtk::ListItem) -> (Self::Root, Self::Widgets) {",
         );
         assert!(
-            body.contains("let hover_on = overlay.clone();")
+            body.contains("let hover_on = overlay.downgrade();")
                 && body.contains("hover_on.add_css_class(\"quick-on\")"),
             "the hover class must go on the overlay -- the one widget here \
              that contains both the row and the strip"
         );
         assert!(
-            body.contains("let hover_off = overlay.clone();")
+            body.contains("let hover_off = overlay.downgrade();")
                 && body.contains("hover_off.remove_css_class(\"quick-on\")"),
             "and leaving the row must take it off that same widget"
         );
@@ -1259,8 +1288,14 @@ mod tests {
             "fn setup(_item: &gtk::ListItem) -> (Self::Root, Self::Widgets) {",
         );
         assert!(
-            setup.contains("LIVE_ROWS.with(|rows| rows.borrow_mut().push(widgets.clone()));"),
+            setup.contains("rows.push(widgets.clone());"),
             "a row can only be repainted in place if its widgets were registered"
+        );
+        // T-184: and a row the list has disposed must be let go, or every
+        // store replacement leaks a screenful of rows.
+        assert!(
+            setup.contains("rows.retain(|w| !w.shown.get() || w.thread.root().is_some());"),
+            "LIVE_ROWS must drop rows that have left the window"
         );
         let live = extract_brace_body(
             src,

@@ -1709,6 +1709,26 @@ scrollbar.overlay-indicator:not(.hovering):not(.dragging) slider {
   border: 1px solid transparent;
 }
 
+/* T-185: GTK's scroll-edge hints are theme chrome too. A wheel or touchpad
+   scroll that runs into the top of the message list lit `overshoot.top` --
+   a grey band with a glow, drawn just above the pull-to-refresh bubble; a
+   pointer drag never overshoots, so it only showed on the wheel. Owner:
+   "убрать серую линию с тенью совсем". `undershoot` is the same kind of edge
+   line for content that continues past the viewport; both go, everywhere. */
+scrolledwindow > overshoot.top,
+scrolledwindow > overshoot.bottom,
+scrolledwindow > overshoot.left,
+scrolledwindow > overshoot.right,
+scrolledwindow > undershoot.top,
+scrolledwindow > undershoot.bottom,
+scrolledwindow > undershoot.left,
+scrolledwindow > undershoot.right {
+  background: none;
+  box-shadow: none;
+  border: none;
+  outline: none;
+}
+
 /* T-175: the update result stays with its control, above the Inbox toast layer. */
 .update-check-status {
   color: @ink_secondary;

@@ -1017,6 +1017,11 @@ pub fn older_than_cursor(t: &Thread, c: &ThreadCursor) -> bool {
     t.date < c.date || (t.date == c.date && t.id.as_str() < c.id.as_str())
 }
 
+/// True if `t` is newer than the cursor in DESC (date, id) order — earlier in the list.
+pub fn newer_than_cursor(t: &Thread, c: &ThreadCursor) -> bool {
+    t.date > c.date || (t.date == c.date && t.id.as_str() > c.id.as_str())
+}
+
 /// Date headers for an already-sorted page. D38: not a full-scan of the mailbox.
 pub fn stamp_headers<'a>(
     threads: impl IntoIterator<Item = &'a Thread>,

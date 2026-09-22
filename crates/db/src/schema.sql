@@ -623,8 +623,9 @@ CREATE TABLE IF NOT EXISTS sync_requests (
 -- never on the GTK thread -- reading a body file per row is disk work. Rows
 -- are deleted as they are handled whether or not the recomputed snippet
 -- differs, so the queue always empties; `Database::migrate`'s `current < 26`
--- block seeds it from the rows that actually look damaged, and on a fresh
--- install `messages` is empty and the block is a no-op.
+-- block seeds it from the ampersand-run rows, and the `current < 30` block
+-- (T-182) seeds leftover CSS/HTML from the character-wise tag stripper.
+-- On a fresh install `messages` is empty and both blocks are a no-op.
 CREATE TABLE IF NOT EXISTS snippet_repairs (
     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
 );

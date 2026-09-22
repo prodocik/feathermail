@@ -891,6 +891,7 @@ fn call_tool_inner(
                 folder_id: FolderId(string_arg(args, "folder_id")?.into()),
                 filter: ThreadFilter::All,
                 after: cursor_arg(args)?,
+                before: None,
                 limit: limit_arg(args)?,
             })?;
             Ok(
@@ -904,6 +905,7 @@ fn call_tool_inner(
                 folder_id: FolderId("snoozed".into()),
                 filter: ThreadFilter::All,
                 after: cursor_arg(args)?,
+                before: None,
                 limit: limit_arg(args)?,
             })?;
             Ok(
@@ -2116,6 +2118,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 4,
             })
             .unwrap()
@@ -2142,6 +2145,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -2161,6 +2165,7 @@ mod tests {
                 folder_id: FolderId("snoozed".into()),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 4,
             })
             .unwrap()
@@ -2204,6 +2209,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -2488,6 +2494,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -2550,6 +2557,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -2590,6 +2598,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -2652,6 +2661,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -2721,6 +2731,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -2761,6 +2772,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -2837,6 +2849,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -2886,6 +2899,7 @@ mod tests {
                 folder_id: archive,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 10,
             })
             .unwrap()
@@ -2902,6 +2916,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 10,
             })
             .unwrap()
@@ -2927,6 +2942,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -2967,6 +2983,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3030,6 +3047,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -3084,6 +3102,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3120,6 +3139,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3174,6 +3194,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -3233,6 +3254,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3274,6 +3296,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3334,6 +3357,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -3389,6 +3413,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3426,6 +3451,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3480,6 +3506,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3538,6 +3565,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -3633,6 +3661,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3736,6 +3765,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -3824,6 +3854,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -3916,6 +3947,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -4005,6 +4037,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 3,
             })
             .unwrap()
@@ -4054,6 +4087,7 @@ mod tests {
                 folder_id: FolderId("snoozed".into()),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 10,
             })
             .unwrap()
@@ -4079,6 +4113,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4122,6 +4157,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4187,6 +4223,7 @@ mod tests {
             folder_id: inbox.clone(),
             filter: ThreadFilter::All,
             after: None,
+            before: None,
             limit: 1,
         })
         .unwrap()
@@ -4541,6 +4578,7 @@ mod tests {
                     folder_id: inbox.clone(),
                     filter: ThreadFilter::All,
                     after: None,
+                    before: None,
                     limit: 1,
                 })
                 .unwrap()
@@ -4624,6 +4662,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4732,6 +4771,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4770,6 +4810,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4818,6 +4859,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4877,6 +4919,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4920,6 +4963,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4954,6 +4998,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -4987,6 +5032,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -5032,6 +5078,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 200,
             })
             .unwrap()
@@ -5155,6 +5202,7 @@ mod tests {
                 folder_id: inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()
@@ -5850,6 +5898,7 @@ mod tests {
                 folder_id: inbox.clone(),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap()

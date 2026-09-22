@@ -43,6 +43,7 @@ pub mod bodylog;
 pub mod connector;
 pub mod provider_factory;
 pub mod provision;
+mod push;
 pub mod worker;
 
 pub use autoconfig::{spawn_autoconfig, AutoconfigOutcome, LOOKUP_TIMEOUT};

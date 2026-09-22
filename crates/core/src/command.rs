@@ -87,7 +87,13 @@ pub struct ListThreadsQuery {
     /// a GTK post-filter), so the total and cursor describe the filtered
     /// result set even when its first matching thread is beyond page one.
     pub filter: ThreadFilter,
+    /// Older than this cursor (further down a date-DESC list). Mutually
+    /// exclusive with [`Self::before`].
     pub after: Option<ThreadCursor>,
+    /// Newer than this cursor (further up a date-DESC list). Mutually
+    /// exclusive with [`Self::after`]. T-183: the shell windows the
+    /// in-memory list and needs this to scroll back toward newer mail.
+    pub before: Option<ThreadCursor>,
     pub limit: usize,
 }
 
@@ -100,7 +106,10 @@ pub struct ListThreadsQuery {
 pub struct UnifiedThreadsQuery {
     pub kind: FolderKind,
     pub filter: ThreadFilter,
+    /// Older than this cursor. Mutually exclusive with [`Self::before`].
     pub after: Option<ThreadCursor>,
+    /// Newer than this cursor. Mutually exclusive with [`Self::after`].
+    pub before: Option<ThreadCursor>,
     pub limit: usize,
 }
 

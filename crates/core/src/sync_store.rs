@@ -3681,6 +3681,7 @@ mod tests {
                 folder_id: crate::model::FolderId("inbox".into()),
                 filter: crate::model::ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 64,
             })
             .unwrap();
@@ -3757,6 +3758,7 @@ mod tests {
                 folder_id: crate::model::FolderId("inbox".into()),
                 filter: crate::model::ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 64,
             })
             .unwrap();
@@ -3966,6 +3968,7 @@ mod tests {
                 folder_id: crate::model::FolderId("inbox".into()),
                 filter: crate::model::ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 64,
             })
             .unwrap();

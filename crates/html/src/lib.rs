@@ -57,7 +57,7 @@ pub use select::{
     parse_message, AttachmentInfo, AttachmentTransferEncoding, BodyContent, ParsedMessage,
     UnsanitizedHtml,
 };
-pub use text::text_for_search;
+pub use text::{text_for_search, visible_text, visible_text_sanitized};
 
 /// Workspace probe so `cargo test -p feathermail-html` always has at least
 /// one trivially-passing test independent of the parser itself.

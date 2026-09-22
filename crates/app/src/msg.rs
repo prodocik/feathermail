@@ -11,6 +11,7 @@ use feathermail_core::{
 use feathermail_service::AutoconfigOutcome;
 
 use crate::html_view::PreparedBody;
+use crate::loading::NotificationSnapshot;
 use crate::nav::{PrefKey, SettingsPage};
 use crate::shell::MailtoDraft;
 
@@ -503,6 +504,11 @@ pub enum Msg {
         gen: u64,
         first: bool,
         page: ThreadPage,
+    },
+    NotificationsLoaded {
+        account_id: AccountId,
+        seeded: Option<i64>,
+        result: Result<NotificationSnapshot, String>,
     },
     /// T-129: the warm-up list for the folder on screen, read off the GTK
     /// thread. `gen` is `App::threads_gen`, so a list for a folder the

@@ -8,6 +8,7 @@ use gtk4::prelude::*;
 #[macro_use]
 mod bodylog;
 mod html_view;
+mod loading;
 mod mail_writer;
 mod msg;
 mod nav;

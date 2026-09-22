@@ -21,7 +21,7 @@ use std::collections::HashMap;
 pub struct UnsanitizedHtml(String);
 
 impl UnsanitizedHtml {
-    fn new(html: String) -> Self {
+    pub(crate) fn new(html: String) -> Self {
         UnsanitizedHtml(html)
     }
 

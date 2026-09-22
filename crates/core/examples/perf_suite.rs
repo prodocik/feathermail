@@ -240,6 +240,7 @@ fn list_query(
         folder_id: folder_id.clone(),
         filter: ThreadFilter::All,
         after,
+        before: None,
         limit: LIST_PAGE,
     }
 }

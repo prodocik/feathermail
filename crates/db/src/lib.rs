@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// Schema version written by [`Database::open`].
-pub const SCHEMA_VERSION: i32 = 29;
+pub const SCHEMA_VERSION: i32 = 30;
 
 /// Inbox page query. T-005/D15 require its folder-local index even when
 /// another account-wide ordering index exists for FTS search, so the SQL pins
@@ -730,6 +730,35 @@ impl Database {
             self.conn.execute(
                 "INSERT OR IGNORE INTO fts_pending (message_id, queued_at)
                  SELECT id, strftime('%s','now') FROM messages",
+                [],
+            )?;
+        }
+        if current < 30 {
+            // T-182: after T-144 a safe `<style>` block survives sanitizing,
+            // and the card's character-wise tag stripper dumped that CSS
+            // (and leftover markup from HTML labelled as text/plain) into
+            // `messages.snippet`. The extractor now uses the same tokenizer
+            // as search; these rows were written by the broken one. Only
+            // snippets that look like markup/CSS are queued -- a genuine
+            // letter mentioning "margin" without a colon is left alone, and
+            // a row whose match is genuine is visited once and dropped.
+            self.conn.execute(
+                "INSERT OR IGNORE INTO snippet_repairs (message_id)
+                 SELECT id FROM messages
+                 WHERE body_path IS NOT NULL AND (
+                    snippet LIKE '%font-family%'
+                    OR snippet LIKE '%!important%'
+                    OR snippet LIKE '%mso-%'
+                    OR snippet LIKE '%<style%'
+                    OR snippet LIKE '%<div%'
+                    OR snippet LIKE '%<table%'
+                    OR snippet LIKE '%<html%'
+                    OR snippet LIKE '%<!DOCTYPE%'
+                    OR snippet LIKE '%</%'
+                    OR snippet LIKE '%margin:%'
+                    OR snippet LIKE '%padding:%'
+                    OR snippet LIKE '%@media%'
+                 )",
                 [],
             )?;
         }
@@ -2768,6 +2797,72 @@ CREATE INDEX IF NOT EXISTS fts_pending_queued_at ON fts_pending (queued_at);
             queued,
             vec!["broken".to_string()],
             "only a damaged snippet with a body to recompute from is queued"
+        );
+    }
+
+    /// T-182: a profile that stored list-card snippets with the
+    /// character-wise tag stripper carries CSS and leftover markup in
+    /// `messages.snippet`. The upgrade must queue exactly those rows --
+    /// not every message, and not the ones with no cached body.
+    #[test]
+    fn migrate_queues_css_and_markup_snippets_and_only_those() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.conn
+                .execute_batch(
+                    "INSERT INTO accounts (id, name, email, provider, created_at, updated_at)
+                     VALUES ('acct', 'Reader', 'reader@example.test', 'imap', 0, 0);
+                     INSERT INTO folders (id, account_id, name, kind)
+                     VALUES ('acct:inbox', 'acct', 'Inbox', 'inbox');
+                     INSERT INTO threads (id, account_id, folder_id, subject, snippet, date)
+                     VALUES ('t1', 'acct', 'acct:inbox', 'Sale', '', 1);
+                     INSERT INTO messages
+                        (id, account_id, thread_id, folder_id, date, snippet, body_path)
+                     VALUES
+                        ('css', 'acct', 't1', 'acct:inbox', 1,
+                         '.wrapper { font-family: Helvetica } Invoice',
+                         'ac/css.eml'),
+                        ('markup', 'acct', 't1', 'acct:inbox', 2,
+                         '<div>Hello from the letter</div>',
+                         'ac/markup.eml'),
+                        ('clean', 'acct', 't1', 'acct:inbox', 3, 'Invoice attached',
+                         'ac/clean.eml'),
+                        ('nobody', 'acct', 't1', 'acct:inbox', 4,
+                         'font-family leftover without a body', NULL);
+                     DELETE FROM snippet_repairs;
+                     DELETE FROM schema_migrations;
+                     INSERT INTO schema_migrations (version, applied_at) VALUES (29, 0);",
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let queued: Vec<String> = db
+            .conn
+            .prepare("SELECT message_id FROM snippet_repairs ORDER BY message_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            queued,
+            vec!["css".to_string(), "markup".to_string()],
+            "only markup/CSS snippets with a body to recompute from are queued"
+        );
+        db.conn.execute("DELETE FROM snippet_repairs", []).unwrap();
+        drop(db);
+        let reopened = Database::open(&path).unwrap();
+        let remaining: i64 = reopened
+            .conn
+            .query_row("SELECT COUNT(*) FROM snippet_repairs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "a completed migration must not requeue on restart"
         );
     }
 

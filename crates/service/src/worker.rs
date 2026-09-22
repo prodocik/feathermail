@@ -199,6 +199,7 @@ use feathermail_sync::schedule::{next_sync, Decision, Focus, FolderInput, Folder
 use feathermail_sync::SyncError;
 
 use crate::provider_factory::{IdleRound, MailSession, ProviderFactory};
+use crate::push::PushState;
 
 /// Upper bound on how long the worker sleeps while it believes there is
 /// nothing to do (D12: a bounded poll, not an unbounded block, so an
@@ -263,15 +264,16 @@ impl IndexBatcher for Core {
 }
 
 /// One [`DEFAULT_SNIPPET_REPAIR_BATCH`]-sized pass over `snippet_repairs`
-/// (T-134). Same shape, same loop turn and the same reason as
+/// (T-134, T-182). Same shape, same loop turn and the same reason as
 /// [`drain_one_index_batch`] below: recomputing a preview means reading a
 /// cached body off disk, which the GTK thread may not do (D11), and it is
 /// local work with no `account_id`, so it must keep making progress while
 /// every account sits in connect backoff.
 ///
-/// The queue is finite and seeded once by the v26 migration: it drains and
-/// then costs one `COUNT(*)`-free `SELECT ... LIMIT` per loop turn forever
-/// after, exactly like `fts_pending` when the index is caught up. Errors
+/// The queue is finite and seeded by migrations (v26 ampersand runs, v30
+/// leftover CSS/HTML): it drains and then costs one `COUNT(*)`-free
+/// `SELECT ... LIMIT` per loop turn forever after, exactly like
+/// `fts_pending` when the index is caught up. Errors
 /// share [`INDEX_ERROR_COOLDOWN_SECS`]' reasoning but keep their own
 /// deadline, so a wedged repair cannot silently stall indexing.
 fn drain_one_snippet_repair_batch(
@@ -409,6 +411,9 @@ pub enum SyncEvent {
         account_id: AccountId,
         folder_id: String,
         ok: bool,
+        /// The pass may have changed message rows. A quiet successful
+        /// poll only updates sync bookkeeping and needs no Inbox refresh.
+        changed: bool,
         error: Option<SyncFailureReason>,
     },
     /// T-035/D26: one or more client-local snoozes reached their deadline
@@ -902,6 +907,10 @@ struct SchedulerSources {
     viewport: Arc<Mutex<Viewport>>,
     refresh_accounts: Arc<Mutex<VecDeque<AccountId>>>,
     power: Box<dyn PowerProbe>,
+    /// T-184: what the per-account `IDLE` watchers heard and which
+    /// accounts they currently cover. Empty for a factory without
+    /// [`ProviderFactory::push_factory`], i.e. every test fake.
+    push: PushState,
 }
 
 /// T-090: one consistent read of the world for one [`next_sync`]
@@ -1020,6 +1029,7 @@ pub fn start_deferred(
         SystemClock,
         SysfsPowerProbe::system(),
         Some((gate_tx, gate_rx)),
+        None,
     )
 }
 
@@ -1040,7 +1050,21 @@ pub(crate) fn start_with_clock(
     clock: impl WorkerClock + 'static,
     power: impl PowerProbe + 'static,
 ) -> SyncHandle {
-    start_with_clock_and_gate(db_path, factory, events, clock, power, None)
+    start_with_clock_and_gate(db_path, factory, events, clock, power, None, None)
+}
+
+/// [`start_with_clock`] with a caller-held [`PushState`] and no watcher
+/// supervisor: the tests play the watchers' part by writing to it.
+#[cfg(test)]
+pub(crate) fn start_with_push(
+    db_path: impl Into<PathBuf>,
+    factory: impl ProviderFactory + 'static,
+    events: impl Fn(SyncEvent) + Send + 'static,
+    clock: impl WorkerClock + 'static,
+    power: impl PowerProbe + 'static,
+    push: PushState,
+) -> SyncHandle {
+    start_with_clock_and_gate(db_path, factory, events, clock, power, None, Some(push))
 }
 
 fn start_with_clock_and_gate(
@@ -1050,6 +1074,7 @@ fn start_with_clock_and_gate(
     clock: impl WorkerClock + 'static,
     power: impl PowerProbe + 'static,
     start_gate: Option<(mpsc::Sender<StartGate>, mpsc::Receiver<StartGate>)>,
+    injected_push: Option<PushState>,
 ) -> SyncHandle {
     let db_path = db_path.into();
     let (tx, rx) = mpsc::channel();
@@ -1078,6 +1103,26 @@ fn start_with_clock_and_gate(
                     return;
                 }
             }
+            // T-184: started behind the same gate as `run`, so no watcher
+            // dials a server before the shell's first frame (T-067), and
+            // stopped the moment `run` returns.
+            let push_stop = Arc::new(AtomicBool::new(false));
+            let push = match injected_push {
+                Some(push) => push,
+                None => {
+                    let push = PushState::default();
+                    if let Some(push_factory) = factory.push_factory() {
+                        crate::push::spawn_supervisor(
+                            db_path.clone(),
+                            push_factory,
+                            push.clone(),
+                            self_tx.clone(),
+                            Arc::clone(&push_stop),
+                        );
+                    }
+                    push
+                }
+            };
             run(
                 db_path,
                 Box::new(factory),
@@ -1089,8 +1134,10 @@ fn start_with_clock_and_gate(
                     viewport: viewport_for_worker,
                     refresh_accounts: refresh_accounts_for_worker,
                     power: Box::new(power),
+                    push,
                 },
-            )
+            );
+            push_stop.store(true, Ordering::SeqCst);
         })
         .expect("spawning the background sync thread must not fail");
     SyncHandle {
@@ -1310,7 +1357,7 @@ fn run(
             let _ = self_tx.send(WorkerCommand::Wake);
         }
 
-        // T-134: and one pass over `snippet_repairs`, for the same reasons
+        // T-134 / T-182: and one pass over `snippet_repairs`, for the same reasons
         // and with the same "rows left behind get the next turn" handshake.
         if drain_one_snippet_repair_batch(
             &core,
@@ -1348,6 +1395,13 @@ fn run(
                         .filter(|id| connect_due(&connect_backoff, id, now))
                 })
                 .or_else(|| next_refresh_account(&sources))
+                // T-184: then an account whose watcher just heard a push.
+                .or_else(|| {
+                    sources
+                        .push
+                        .next_pushed()
+                        .filter(|id| connect_due(&connect_backoff, id, now))
+                })
                 // Any of the three jumps above skips `pick_account`, which
                 // is the only other place `account_count` is refreshed. On
                 // the very first pass it still holds its starting `1`, and
@@ -1580,6 +1634,15 @@ fn run(
             connected = None;
             continue;
         }
+        // T-184: same for a push another account's watcher heard -- unless
+        // that account is serving a connect backoff, which would turn this
+        // into a disconnect/reconnect loop against the current one.
+        if sources.push.next_pushed().is_some_and(|wanted| {
+            wanted != current_id && connect_due(&connect_backoff, &wanted, clock.now())
+        }) {
+            connected = None;
+            continue;
+        }
 
         let (account_id, provider) = connected
             .as_mut()
@@ -1602,12 +1665,20 @@ fn run(
                 // sourcing and the poisoned-lock fallback.
                 let schedule = ScheduleSnapshot::capture(clock.now(), &sources);
                 let forced = next_refresh_account(&sources).as_ref() == Some(account_id);
-                let step = if forced {
+                // T-184: a push names the Inbox, not whatever is on screen.
+                let pushed = !forced && sources.push.next_pushed().as_ref() == Some(account_id);
+                let step = if forced || pushed {
+                    let open_folder = if pushed {
+                        None
+                    } else {
+                        schedule.view.open_folder.as_deref()
+                    };
                     sync_forced_folder(
                         &core,
                         account_id,
                         &mut **provider,
-                        &schedule,
+                        open_folder,
+                        schedule.now,
                         &rx,
                         events,
                         &pending_fetches,
@@ -1625,6 +1696,9 @@ fn run(
                 };
                 if forced {
                     finish_refresh_account(&sources, account_id);
+                }
+                if pushed {
+                    sources.push.finish_pushed(account_id);
                 }
                 match step {
                     FolderSyncStep::Shutdown => return,
@@ -1718,17 +1792,26 @@ fn run(
                             } else {
                                 wait
                             };
-                            match watch_inbox_for_push(
-                                &core,
-                                account_id,
-                                &mut **provider,
-                                schedule.view.open_folder.as_deref(),
-                                idle_ceiling,
-                                &clock,
-                                &rx,
-                                events,
-                                &pending_fetches,
-                            ) {
+                            // T-184: a watcher already holds this account's
+                            // Inbox in `IDLE` on its own connection, so this
+                            // session's time goes to the next account rather
+                            // than to a second, redundant `IDLE` here.
+                            let step = if sources.push.is_live(account_id) {
+                                InboxWatchStep::NoInboxFolder
+                            } else {
+                                watch_inbox_for_push(
+                                    &core,
+                                    account_id,
+                                    &mut **provider,
+                                    schedule.view.open_folder.as_deref(),
+                                    idle_ceiling,
+                                    &clock,
+                                    &rx,
+                                    events,
+                                    &pending_fetches,
+                                )
+                            };
+                            match step {
                                 InboxWatchStep::Shutdown => return,
                                 InboxWatchStep::Synced { drop_session } => {
                                     // Something changed and was just
@@ -1950,17 +2033,19 @@ enum FolderSyncStep {
 /// scheduler. The focused real folder wins; overlays and All Accounts fall
 /// back to this account's Inbox. The command remains bounded to one folder
 /// per account so refreshing a unified view cannot monopolize the worker.
+#[allow(clippy::too_many_arguments)]
 fn sync_forced_folder(
     core: &Core,
     account_id: &AccountId,
     session: &mut dyn MailSession,
-    schedule: &ScheduleSnapshot,
+    open_folder: Option<&str>,
+    now: i64,
     rx: &Receiver<WorkerCommand>,
     events: &(dyn Fn(SyncEvent) + Send),
     pending_fetches: &RefCell<VecDeque<PendingFetch>>,
 ) -> FolderSyncStep {
     let folders = core.folder_sync_inputs(account_id).unwrap_or_default();
-    let Some(folder) = idle_watch_folder(&folders, schedule.view.open_folder.as_deref()) else {
+    let Some(folder) = idle_watch_folder(&folders, open_folder) else {
         return FolderSyncStep::Idle { hint: None };
     };
 
@@ -1974,7 +2059,7 @@ fn sync_forced_folder(
         account_id,
         session,
         &folder.id,
-        schedule.now,
+        now,
         &is_cancelled,
         events,
     );
@@ -2120,15 +2205,16 @@ fn run_one_folder_sync(
         account_id: account_id.clone(),
         folder_id: folder_id.to_string(),
     });
-    let (ok, reason, drop_session) = match core.remote_folder(account_id, folder_id) {
+    let (ok, reason, drop_session, changed) = match core.remote_folder(account_id, folder_id) {
         Ok(remote_name) => {
             let mut store = core.sync_store(account_id, folder_id);
             match session.sync_one_folder(&mut store, &remote_name, now, is_cancelled) {
-                Ok(_) => (true, None, false),
+                Ok(outcome) => (true, None, false, sync_outcome_changes_messages(&outcome)),
                 Err(err) => (
                     false,
                     Some(sync_failure_reason(&err)),
                     should_drop_session(&err),
+                    true,
                 ),
             }
         }
@@ -2142,13 +2228,14 @@ fn run_one_folder_sync(
         // it says "now", success or not). `Other`, not `Auth`, and no
         // session drop: nothing here ever touched a session, so there is
         // nothing to drop.
-        Err(_) => (false, Some(SyncFailureReason::Other), false),
+        Err(_) => (false, Some(SyncFailureReason::Other), false, false),
     };
     let _ = core.record_sync_attempt(account_id, folder_id, ok, now);
     events(SyncEvent::FolderSynced {
         account_id: account_id.clone(),
         folder_id: folder_id.to_string(),
         ok,
+        changed,
         error: reason,
     });
     FolderSyncOutcome {
@@ -2159,6 +2246,13 @@ fn run_one_folder_sync(
         // the live session is still in hand.
         ok,
     }
+}
+
+fn sync_outcome_changes_messages(outcome: &feathermail_sync::SyncOutcome) -> bool {
+    outcome.headers_fetched > 0
+        || outcome.flags_updated > 0
+        || outcome.vanished_removed > 0
+        || outcome.uidvalidity_reset
 }
 
 /// What [`run_one_folder_sync`] found, for its two callers
@@ -2318,6 +2412,13 @@ fn resolve_idle_watch(
     let inbox = folders.iter().find(|f| f.role == FolderRole::Inbox)?;
     let name = core.remote_folder(account_id, &inbox.id).ok()?;
     Some((inbox.id.clone(), name))
+}
+
+/// T-184: the Inbox mailbox name a push watcher `IDLE`s on, or `None`
+/// before the account's first folder walk has resolved one.
+pub(crate) fn resolve_inbox_watch(core: &Core, account_id: &AccountId) -> Option<String> {
+    let folders = core.folder_sync_inputs(account_id).ok()?;
+    resolve_idle_watch(&folders, core, account_id, None).map(|(_, name)| name)
 }
 
 /// Watches `account_id`'s focused-or-Inbox folder for a server push
@@ -5990,6 +6091,127 @@ mod tests {
         );
     }
 
+    /// T-184: an account a push watcher already holds in `IDLE` must not
+    /// also take an `IDLE` slice of the worker's one session -- the slice
+    /// is what made the other accounts wait their turn.
+    #[test]
+    fn an_account_covered_by_a_push_watcher_gets_no_idle_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        {
+            Core::open(&path).unwrap();
+        }
+        seed_account_with_due_folder(&path, "acc1", "acc1:inbox", "INBOX1");
+        seed_account_with_due_folder(&path, "acc2", "acc2:inbox", "INBOX2");
+        let start_at = 1_700_000_000i64;
+        stamp_folder_last_sync_at(&path, "acc1", "acc1:inbox", start_at);
+        stamp_folder_last_sync_at(&path, "acc2", "acc2:inbox", start_at);
+
+        let push = PushState::default();
+        push.live.lock().unwrap().insert("acc1".into());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let factory = SyncSessionFactory {
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            calls: Arc::clone(&calls),
+        };
+        let clock = FakeClock::new(start_at);
+        let handle = start_with_push(
+            path.clone(),
+            factory,
+            |_e| {},
+            clock,
+            FixedPower(false),
+            push,
+        );
+
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c.starts_with("IDLE:INBOX2:"))
+                    .count()
+                    >= 2
+            },
+            Duration::from_secs(2),
+        );
+        handle.shutdown();
+
+        let seen = calls.lock().unwrap();
+        assert!(
+            seen.iter().any(|c| c.starts_with("IDLE:INBOX2:")),
+            "the uncovered account keeps its IDLE turn: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|c| c.starts_with("IDLE:INBOX1:")),
+            "the watched account must not idle on the worker's session too: {seen:?}"
+        );
+    }
+
+    /// T-184: a push syncs the pushed account's Inbox now, even though it
+    /// is not due and the user is looking at another folder of the same
+    /// account (a forced refresh would have synced the open folder).
+    #[test]
+    fn a_push_syncs_the_pushed_inbox_not_the_folder_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        {
+            Core::open(&path).unwrap();
+        }
+        seed_account_with_due_folder(&path, "acc1", "acc1:inbox", "INBOX1");
+        add_resolvable_folder(&path, "acc1", "acc1:projects", "Projects", "custom");
+        let start_at = 1_700_000_000i64;
+        stamp_folder_last_sync_at(&path, "acc1", "acc1:inbox", start_at);
+        stamp_folder_last_sync_at(&path, "acc1", "acc1:projects", start_at);
+
+        let push = PushState::default();
+        push.live.lock().unwrap().insert("acc1".into());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let factory = SyncSessionFactory {
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            calls: Arc::clone(&calls),
+        };
+        let clock = FakeClock::new(start_at);
+        let handle = start_with_push(
+            path.clone(),
+            factory,
+            |_e| {},
+            clock,
+            FixedPower(false),
+            push.clone(),
+        );
+        handle.report_viewport(Viewport {
+            open_folder: Some("acc1:projects".into()),
+            ..Viewport::default()
+        });
+        push.pushed
+            .lock()
+            .unwrap()
+            .push_back(AccountId("acc1".into()));
+        handle.wake();
+
+        wait_until(
+            || calls.lock().unwrap().iter().any(|c| c == "INBOX1"),
+            Duration::from_secs(2),
+        );
+        handle.shutdown();
+
+        let seen = calls.lock().unwrap();
+        assert!(
+            seen.iter().any(|c| c == "INBOX1"),
+            "a push must sync the Inbox that was pushed: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|c| c == "Projects"),
+            "the not-due open folder must not be synced in its place: {seen:?}"
+        );
+        assert!(
+            push.pushed.lock().unwrap().is_empty(),
+            "the push must be consumed"
+        );
+    }
+
     /// Two accounts, both with a resolvable Inbox that is not due: each
     /// must still get an `idle_once` turn. Before this remainder the
     /// `account_count > 1` branch dropped the session and never called
@@ -7067,6 +7289,7 @@ mod tests {
             fired[3],
             SyncEvent::FolderSynced {
                 ok: true,
+                changed: false,
                 error: None,
                 ..
             }
@@ -7386,6 +7609,40 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn quiet_sync_outcomes_do_not_invalidate_mail_but_every_mutation_does() {
+        assert!(!sync_outcome_changes_messages(&SyncOutcome::default()));
+        assert!(!sync_outcome_changes_messages(&SyncOutcome {
+            cancelled: true,
+            ..Default::default()
+        }));
+        for outcome in [
+            SyncOutcome {
+                headers_fetched: 1,
+                ..Default::default()
+            },
+            SyncOutcome {
+                flags_updated: 1,
+                ..Default::default()
+            },
+            SyncOutcome {
+                vanished_removed: 1,
+                ..Default::default()
+            },
+            SyncOutcome {
+                uidvalidity_reset: true,
+                ..Default::default()
+            },
+            SyncOutcome {
+                headers_fetched: 1,
+                cancelled: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(sync_outcome_changes_messages(&outcome));
+        }
     }
 
     /// A [`WorkerCommand::Shutdown`] sent while a sync pass is running
@@ -8102,7 +8359,8 @@ mod tests {
             &core,
             &AccountId("acc1".into()),
             &mut session,
-            &schedule_at(now),
+            schedule_at(now).view.open_folder.as_deref(),
+            now,
             &rx,
             &|_e| {},
             &RefCell::new(VecDeque::new()),

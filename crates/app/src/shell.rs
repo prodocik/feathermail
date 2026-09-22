@@ -42,6 +42,7 @@ use relm4::gtk;
 use relm4::prelude::*;
 use relm4::typed_view::list::TypedListView;
 
+use crate::loading::{spawn_notification_read, LoadGate, NotificationReads, NotificationSnapshot};
 use crate::mail_writer::{with_retries, MailSink, MailWriter};
 use crate::msg::{MailboxPreset, Msg, SnoozePreset, UpdateCheck, WizardEmail};
 use crate::nav::{
@@ -1381,6 +1382,10 @@ pub struct App {
     /// `list_threads` result against a stale reply landing after the user
     /// has already navigated elsewhere.
     threads_gen: u64,
+    page_load: LoadGate,
+    page_failed: bool,
+    page_refresh_pending: bool,
+    warmup_requested_gen: Option<u64>,
     /// T-121: same shape as `threads_gen` for the background sidebar
     /// recount. Folder clicks do not bump this -- they paint `.active`
     /// locally and leave the counts alone.
@@ -1570,6 +1575,9 @@ pub struct App {
     /// reply for a message the user has since navigated away from is
     /// dropped instead of overwriting `body_state`.
     body_gen: u64,
+    body_lookup: LoadGate,
+    body_prepare: LoadGate,
+    body_available_gen: Option<u64>,
     /// T-109: how many live fetches of [`Self::body_message_id`] have
     /// already come back empty-handed. Counts attempts, not failures of a
     /// particular kind, and resets whenever the pane turns to a different
@@ -1597,8 +1605,10 @@ pub struct App {
     /// goes away so an idle/plain-text shell does not retain WebKit.
     html_view: Option<IsolatedHtmlView>,
     html_view_host: gtk::Box,
-    sound_player: Option<gtk::MediaFile>,
+    /// T-184: one player per sound, kept for the process lifetime.
+    sound_players: HashMap<&'static str, gtk::MediaFile>,
     notification_watermarks: HashMap<AccountId, i64>,
+    notification_reads: NotificationReads,
     muted_notification_accounts: HashSet<AccountId>,
     /// T-122: every notification this process handed to the shell, so
     /// closing the window can hand them all back. Shared with the two
@@ -2186,6 +2196,12 @@ impl App {
         popover.add_css_class("fm-menu");
         popover.set_has_arrow(false);
         popover.set_parent(&self.list.view);
+        // T-184: a new picker per use, so the closed one must let go of the
+        // list, or every Move left a popover parented there for good.
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
         let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let title = gtk::Label::new(Some("Move to"));
         title.add_css_class("prompt-title");
@@ -2197,11 +2213,13 @@ impl App {
             }
             let item = crate::rows::menu_item(&folder.folder.label);
             let tx = sender.input_sender().clone();
-            let pop = popover.clone();
+            let pop = popover.downgrade();
             let id = folder.folder.id.as_str().to_string();
             item.connect_clicked(move |_| {
                 tx.emit(Msg::MoveTo(id.clone()));
-                pop.popdown();
+                if let Some(pop) = pop.upgrade() {
+                    pop.popdown();
+                }
             });
             col.append(&item);
         }
@@ -2273,18 +2291,23 @@ impl App {
             (None, Vec::new())
         };
         self.selected_thread_obj = thread;
-        self.expanded_message_id =
+        let expanded =
             pick_expanded_message(&messages, self.expanded_message_id.as_ref()).or_else(|| {
                 self.selected_thread_obj
                     .as_ref()
                     .and_then(|t| t.message_id.clone())
             });
+        let cards_changed =
+            self.thread_messages != messages || self.expanded_message_id != expanded;
+        self.expanded_message_id = expanded;
         self.thread_messages = messages;
         // T-032: keep the preview context menu's "Open" item pointed at
         // the thread that is actually open (re-selecting it is a no-op).
         *self.preview_menu_open_id.borrow_mut() = self.selected.clone();
         self.refresh_incoming_attachments(sender);
-        self.rebuild_thread_cards(sender);
+        if cards_changed {
+            self.rebuild_thread_cards(sender);
+        }
         self.request_body(sender);
     }
 
@@ -2325,6 +2348,7 @@ impl App {
                     self.body_message_id.as_ref().map(|m| m.0.clone())
                 );
                 self.body_message_id = Some(id.clone());
+                self.body_raw = None;
                 self.body_gen += 1;
                 // T-109: a different message is a fresh ladder.
                 self.body_retries = 0;
@@ -2390,6 +2414,7 @@ impl App {
     /// method must not look up or prepare bodies — `request_body` is the
     /// only door, and it takes the expanded id.
     fn rebuild_thread_cards(&self, sender: &ComponentSender<Self>) {
+        bodylog!("cards BUILD count={}", self.thread_messages.len());
         if self.letter_body.parent().is_some() {
             self.letter_body.unparent();
         }
@@ -2511,8 +2536,11 @@ impl App {
         self.settings_writer.write(patch);
     }
 
-    fn spawn_prepare(&self, bytes: Vec<u8>, sender: &ComponentSender<Self>) {
+    fn spawn_prepare(&mut self, bytes: Vec<u8>, sender: &ComponentSender<Self>) {
         let gen = self.body_gen;
+        if !self.body_prepare.begin(gen) {
+            return;
+        }
         let opts = self.current_prepare_opts();
         let tx = sender.input_sender().clone();
         spawn_prepare_body(bytes, opts, gen, move |msg| tx.emit(msg));
@@ -2963,6 +2991,9 @@ impl App {
     /// for why the split exists.
     fn lookup_body_async(&mut self, id: MessageId, sender: &ComponentSender<Self>) {
         let gen = self.body_gen;
+        if !self.body_lookup.begin(gen) {
+            return;
+        }
         // T-136: `self.letter`, not `self.reader` -- see the field's doc
         // comment. This lookup must not wait behind a sidebar recount.
         let letter = Arc::clone(&self.letter);
@@ -2991,6 +3022,7 @@ impl App {
         );
         match result {
             Ok(BodyLookup::Cached(bytes)) => {
+                self.body_available_gen = None;
                 bodylog!("lookup HIT   {} bytes on disk", bytes.len());
                 self.body_raw = Some(bytes.clone());
                 // Stay Loading until parse+sanitize finish off-thread
@@ -2999,6 +3031,14 @@ impl App {
                 self.spawn_prepare(bytes, sender);
             }
             Ok(BodyLookup::NotCached) => {
+                // A warm-up may have committed after this lookup's SQL
+                // snapshot but before its reply reached GTK. Re-read the
+                // cache once instead of queuing another network request.
+                if self.body_available_gen == Some(self.body_gen) {
+                    self.body_available_gen = None;
+                    self.lookup_body_async(message_id, sender);
+                    return;
+                }
                 // Cache miss: hand it to the background worker, if this
                 // session has one (T-078 (c); `sync_handle` is `None`
                 // only for the ephemeral/in-memory fallback -- see that
@@ -3073,16 +3113,21 @@ impl App {
             // two preview lines of exactly one row.
             self.repaint_row_for_body(&message_id, sender);
         }
-        if self.body_message_id.as_ref() != Some(&message_id) {
+        if ok
+            && self.body_message_id.as_ref() == Some(&message_id)
+            && self.body_lookup.is_pending(self.body_gen)
+        {
+            self.body_available_gen = Some(self.body_gen);
+        }
+        if !body_ready_needs_action(
+            self.body_message_id.as_ref() == Some(&message_id),
+            &self.body_state,
+            self.body_lookup.is_pending(self.body_gen)
+                || self.body_prepare.is_pending(self.body_gen),
+        ) {
             return;
         }
         if ok {
-            // T-099: the row the reader just opened has a snippet now, and
-            // until this it kept the skeleton it was bound with -- the body
-            // that fills the card is fetched *after* `select_thread` rebound
-            // the row, and nothing came back for it. Same one-card repaint
-            // the warm-up uses: a click must not move the list.
-            self.repaint_row_for_body(&message_id, sender);
             // `Core::store_body` records the parsed attachment metadata in
             // the same transaction as the body cache pointer. Refresh this
             // small, selected-message query before rendering the body so a
@@ -3101,7 +3146,7 @@ impl App {
     /// message headers; GTK never reaches into SQLite or the MIME cache
     /// directly (T-043/D9).
     fn refresh_incoming_attachments(&mut self, sender: &ComponentSender<Self>) {
-        self.incoming_attachments = match (
+        let attachments = match (
             self.account_for_thread(&self.selected),
             self.expanded_message_id.as_ref(),
         ) {
@@ -3113,7 +3158,10 @@ impl App {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        self.refill_incoming_attachments(sender);
+        if self.incoming_attachments != attachments {
+            self.incoming_attachments = attachments;
+            self.refill_incoming_attachments(sender);
+        }
     }
 
     fn refill_incoming_attachments(&self, sender: &ComponentSender<Self>) {
@@ -3484,6 +3532,7 @@ impl App {
     /// and the previous mailbox's reply is fenced off by `threads_gen`,
     /// with the query following when there is something to query.
     fn begin_list_switch(&mut self, sender: &ComponentSender<Self>) {
+        self.page_refresh_pending = false;
         self.list_next = None;
         self.list_prev = None;
         self.header_carry = None;
@@ -3524,6 +3573,10 @@ impl App {
     /// nothing new -- not even that happens: the page is dropped and the
     /// list is left completely alone (see [`App::apply_refresh_page`]).
     fn refresh_list_keeping_place(&mut self, sender: &ComponentSender<Self>) {
+        if self.page_load.is_pending(self.threads_gen) {
+            self.page_refresh_pending = true;
+            return;
+        }
         let loaded = self.loaded_thread_ids().len();
         if !refresh_keeps_place(self.list_ready, loaded) {
             self.reload_list(sender);
@@ -3623,6 +3676,7 @@ impl App {
                 kind,
                 filter: self.filter,
                 after,
+                before: None,
                 limit,
             }),
             None => match self.current_account.clone() {
@@ -3631,6 +3685,7 @@ impl App {
                     folder_id: FolderId(self.folder.clone()),
                     filter: self.filter,
                     after,
+                    before: None,
                     limit,
                 }),
                 None => {
@@ -3640,10 +3695,17 @@ impl App {
             },
         };
         let gen = self.threads_gen;
+        if !self.page_load.begin(gen) {
+            return;
+        }
+        let ticket = self.page_load.ticket(gen);
         let reader = Arc::clone(&self.reader);
         let tx = sender.input_sender().clone();
         std::thread::spawn(move || {
             let reader = reader.lock().unwrap();
+            if !ticket.is_current() {
+                return;
+            }
             let result = match query {
                 PageQuery::Unified(query) => reader.list_unified_threads(query),
                 PageQuery::Single(query) => reader.list_threads(query),
@@ -3662,17 +3724,18 @@ impl App {
     }
 
     /// Renders one page that just arrived from Core (`Msg::ThreadsLoaded`).
-    /// Core gap (see report): `ListThreadsQuery` has no `before` cursor and
-    /// `ThreadPage.prev` is always `None`, unlike FakeMailStore's
-    /// `list_page`, which supports both directions — so unlike the old
-    /// `append_page` there is no prepend case here, only append.
+    /// The current shell keeps every earlier page, so this path appends.
+    /// Core's `prev` describes the incoming page, not the combined list:
+    /// copying it after an append would fetch already loaded rows again.
     ///
     /// The Core query already applies `self.filter`, so its `next`, `prev`,
     /// and total are for the exact result set shown here. That matters when
     /// the first matching thread is older than the initial page.
     fn render_page(&mut self, page: ThreadPage, sender: &ComponentSender<Self>) {
         self.list_next = page.next;
-        self.list_prev = page.prev;
+        if self.list.is_empty() {
+            self.list_prev = page.prev;
+        }
         if page.threads.is_empty() {
             self.fix_selection_after_load(sender);
             return;
@@ -3886,18 +3949,10 @@ impl App {
         self.fetch_page(Some(cur), LIST_PAGE, sender);
     }
 
-    /// T-074 Core gap (see report): `ListThreadsQuery` has no backward
-    /// (`before`) cursor and `ThreadPage.prev` is always `None`, so
-    /// `list_prev` is never `Some` for a Core-backed load — this is a
-    /// permanent no-op today, unlike FakeMailStore's bidirectional
-    /// `list_page`. A future Core change would need a real backward
-    /// cursor before this can prefetch newer mail while scrolled down.
-    fn prefetch_newer(&mut self, sender: &ComponentSender<Self>) {
-        let Some(cur) = self.list_prev.clone() else {
-            return;
-        };
-        self.fetch_page(Some(cur), LIST_PAGE, sender);
-    }
+    /// Every newer page is still in the model. T-183's Core `before`
+    /// cursor is available, but using it here requires a bounded window
+    /// with prepend and viewport anchoring rather than this append path.
+    fn prefetch_newer(&mut self, _sender: &ComponentSender<Self>) {}
 
     fn near_bottom(&self) -> bool {
         let a = &self.list_vadj;
@@ -5458,12 +5513,13 @@ impl App {
             SyncEvent::FolderSynced {
                 account_id,
                 ok: true,
+                changed: true,
                 ..
             } => Some(account_id.clone()),
             _ => None,
         };
         if let Some(account_id) = notification_account {
-            self.notify_new_mail(&account_id);
+            self.notify_new_mail(&account_id, sender);
         }
         let (send_succeeded, send_failed) = match &event {
             SyncEvent::Acked { operation_id } => {
@@ -5562,36 +5618,60 @@ impl App {
     /// died with `SIGTRAP` on every sound it ever tried to play. A sound
     /// that cannot be unpacked is silence, not a crash: `None` here means
     /// the notification arrives without its chime.
-    fn play_sound(&mut self, name: &str, bytes: &'static [u8]) {
-        let Some(path) = unpacked_sound(name, bytes) else {
-            return;
-        };
-        let media = gtk::MediaFile::for_filename(&path);
+    ///
+    /// T-184: the player is created once per sound and rewound on every
+    /// later play. A fresh `MediaFile` per chime left its GStreamer GL
+    /// context behind -- about fifteen descriptors and two threads each --
+    /// so a day of incoming mail walked the process into `EMFILE` and GTK
+    /// aborted ("Too many open files").
+    fn play_sound(&mut self, name: &'static str, bytes: &'static [u8]) {
+        if !self.sound_players.contains_key(name) {
+            let Some(path) = unpacked_sound(name, bytes) else {
+                return;
+            };
+            let media = gtk::MediaFile::for_filename(&path);
+            self.sound_players.insert(name, media);
+        }
+        let media = &self.sound_players[name];
+        media.pause();
+        media.seek(0);
         media.play();
-        self.sound_player = Some(media);
     }
 
-    fn notify_new_mail(&mut self, account_id: &AccountId) {
+    fn notify_new_mail(&mut self, account_id: &AccountId, sender: &ComponentSender<Self>) {
+        if !self.notification_reads.request(account_id) {
+            return;
+        }
         let seeded = self.notification_watermarks.get(account_id).copied();
-        let after = seeded.unwrap_or_default();
-        let (candidates, candidate_count, watermark) = {
-            let locked = self.core.lock().unwrap();
-            (
-                locked
-                    .notification_candidates(account_id, after, NEW_MAIL_NOTIFICATION_LIMIT)
-                    .unwrap_or_default(),
-                // T-159: how many there really are, before the limit cuts
-                // anything -- the one thing the list above cannot say
-                // about itself once it has been truncated.
-                locked
-                    .notification_candidate_count(account_id, after)
-                    .unwrap_or_default(),
-                // Only ever a seed. A mailbox this session has not seen
-                // starts at the newest letter it already holds, so opening
-                // the app does not announce months of unread mail.
-                locked.notification_watermark(account_id).unwrap_or(after),
-            )
-        };
+        let account_id = account_id.clone();
+        let reader = Arc::clone(&self.reader);
+        let tx = sender.input_sender().clone();
+        spawn_notification_read(
+            reader,
+            account_id.clone(),
+            seeded,
+            NEW_MAIL_NOTIFICATION_LIMIT,
+            move |result| {
+                tx.emit(Msg::NotificationsLoaded {
+                    account_id,
+                    seeded,
+                    result,
+                });
+            },
+        );
+    }
+
+    fn apply_notifications(
+        &mut self,
+        account_id: &AccountId,
+        seeded: Option<i64>,
+        snapshot: NotificationSnapshot,
+    ) {
+        let NotificationSnapshot {
+            candidates,
+            count: candidate_count,
+            watermark,
+        } = snapshot;
         let announcement = new_mail_announcement(candidate_count, NEW_MAIL_NOTIFICATION_LIMIT);
         // How far the watermark may move is decided by what was covered,
         // not by what fitted. Raising it to the mailbox's global maximum
@@ -5814,9 +5894,10 @@ impl App {
     /// now: the `reader` handle in a thread of its own, the answer back as
     /// `Msg::WarmupNeeded` under the `threads_gen` guard.
     fn start_prefetch(&mut self, sender: &ComponentSender<Self>) {
-        if self.sync_handle.is_none() {
+        if self.sync_handle.is_none() || self.warmup_requested_gen == Some(self.threads_gen) {
             return;
         }
+        self.warmup_requested_gen = Some(self.threads_gen);
         // T-108: the merged view asks by folder *kind* across every
         // account and gets the account back with each id; a single mailbox
         // asks by folder id and pairs every id with the account that owns
@@ -8248,7 +8329,11 @@ fn refresh_keeps_place(list_ready: bool, loaded: usize) -> bool {
 fn sync_event_reloads_list(event: &SyncEvent) -> bool {
     matches!(
         event,
-        SyncEvent::FolderSynced { ok: true, .. } | SyncEvent::SnoozesWoken { .. }
+        SyncEvent::FolderSynced {
+            ok: true,
+            changed: true,
+            ..
+        } | SyncEvent::SnoozesWoken { .. }
     )
 }
 
@@ -8329,11 +8414,8 @@ fn sync_event_effect(
         // variant's own doc comment, a failed pass already recorded its
         // own outcome and simply waits out backoff -- there is nothing
         // actionable to put in front of the user, so no toast either way.
-        // Refresh unconditionally rather than only on `ok`: `refresh` is
-        // coalesced (`request_sync_refresh`), so paying for a repaint on
-        // the rare failing pass too is cheaper than adding a second,
-        // silent branch here that a test would have to separately prove
-        // never quietly drops a real repaint on the success side.
+        // A quiet successful poll only touches sync bookkeeping. A changed
+        // pass refreshes mail; a failed one refreshes its error/status.
         // The pass is on the wire now. No repaint and nothing to say --
         // the only thing that changed is that the shell can now show the
         // reader that mail is being fetched, which is the whole of what
@@ -8350,10 +8432,12 @@ fn sync_event_effect(
         SyncEvent::FolderSynced {
             account_id,
             folder_id,
+            ok,
+            changed,
             ..
         } => SyncEffect {
             toast: None,
-            refresh: true,
+            refresh: changed || !ok,
             body_ready: None,
             // Whatever the outcome, this folder is no longer in flight --
             // an indicator that only cleared on success would spin for
@@ -8445,6 +8529,14 @@ fn body_can_retry(state: &BodyState) -> bool {
 /// fetch, or the off-thread parse+sanitize that follows either.
 fn body_is_loading(state: &BodyState) -> bool {
     matches!(state, BodyState::Loading)
+}
+
+fn body_ready_needs_action(is_selected: bool, state: &BodyState, local_work_pending: bool) -> bool {
+    is_selected && !local_work_pending && (body_is_loading(state) || body_can_retry(state))
+}
+
+fn same_folder_needs_no_load(current: &str, requested: &str, ready: bool, pending: bool) -> bool {
+    current == requested && (ready || pending)
 }
 
 fn body_shows_html(state: &BodyState) -> bool {
@@ -10232,9 +10324,13 @@ fn nav_folder_menu(
         mark_read.set_tooltip_text(Some(&format!("Nothing unread in “{label}”")));
     }
     let tx = sender.input_sender().clone();
-    let (pop, read_id) = (popover.clone(), id.to_string());
+    // T-184: weak -- the button lives inside this popover, so a strong
+    // capture is a cycle and every sidebar refill leaked the whole menu.
+    let (pop, read_id) = (popover.downgrade(), id.to_string());
     mark_read.connect_clicked(move |_| {
-        pop.popdown();
+        if let Some(pop) = pop.upgrade() {
+            pop.popdown();
+        }
         tx.emit(Msg::MarkFolderRead(read_id.clone()));
     });
     items.append(&mark_read);
@@ -10249,9 +10345,11 @@ fn nav_folder_menu(
     rename.add_css_class("menu-item");
     rename.set_halign(gtk::Align::Fill);
     let tx = sender.input_sender().clone();
-    let (pop, rename_id) = (popover.clone(), id.to_string());
+    let (pop, rename_id) = (popover.downgrade(), id.to_string());
     rename.connect_clicked(move |_| {
-        pop.popdown();
+        if let Some(pop) = pop.upgrade() {
+            pop.popdown();
+        }
         tx.emit(Msg::RenameFolderFrom(rename_id.clone()));
     });
     items.append(&rename);
@@ -10261,9 +10359,11 @@ fn nav_folder_menu(
     delete.add_css_class("destructive");
     delete.set_halign(gtk::Align::Fill);
     let tx = sender.input_sender().clone();
-    let (pop, delete_id) = (popover.clone(), id.to_string());
+    let (pop, delete_id) = (popover.downgrade(), id.to_string());
     delete.connect_clicked(move |_| {
-        pop.popdown();
+        if let Some(pop) = pop.upgrade() {
+            pop.popdown();
+        }
         tx.emit(Msg::DeleteFolderFrom(delete_id.clone()));
     });
     items.append(&delete);
@@ -14458,6 +14558,10 @@ impl SimpleComponent for App {
             chip_folders: folders_cache.clone(),
             folders_cache,
             threads_gen: 0,
+            page_load: LoadGate::default(),
+            page_failed: false,
+            page_refresh_pending: false,
+            warmup_requested_gen: None,
             nav_gen: 0,
             nav_refill_deferred: false,
             focus_gen: 0,
@@ -14506,6 +14610,9 @@ impl SimpleComponent for App {
             incoming_attachment_list: gtk::Box::new(gtk::Orientation::Vertical, 4),
             body_message_id: None,
             body_gen: 0,
+            body_lookup: LoadGate::default(),
+            body_prepare: LoadGate::default(),
+            body_available_gen: None,
             body_retries: 0,
             mark_read_gen: 0,
             body_raw: None,
@@ -14517,8 +14624,9 @@ impl SimpleComponent for App {
                 .collect(),
             html_view: None,
             html_view_host,
-            sound_player: None,
+            sound_players: HashMap::new(),
             notification_watermarks,
+            notification_reads: NotificationReads::default(),
             muted_notification_accounts: core_settings
                 .muted_notification_accounts
                 .iter()
@@ -14891,6 +14999,14 @@ impl SimpleComponent for App {
         let live = letter_shortcuts_live(self.screen, false, self.compose.is_visible());
         match msg {
             Msg::SelectFolder(id) if inbox => {
+                if same_folder_needs_no_load(
+                    &self.folder,
+                    &id,
+                    self.list_ready && !self.page_failed,
+                    self.page_load.is_pending(self.threads_gen),
+                ) {
+                    return;
+                }
                 // T-097(9): the warm-up follows the reader. Whatever is left
                 // for the folder being left behind is dropped rather than
                 // finished; the one already out with the worker is not
@@ -16347,6 +16463,8 @@ impl SimpleComponent for App {
             // `SearchDebounced` use elsewhere in this file.
             Msg::ThreadsLoaded { gen, first, page } => {
                 if gen == self.threads_gen {
+                    self.page_load.finish(gen);
+                    self.page_failed = false;
                     startup_mark("threads_loaded");
                     // T-125: this is the section as Core sees it now --
                     // the page the next visit opens with.
@@ -16386,7 +16504,30 @@ impl SimpleComponent for App {
                     // moment its previews are worth filling in. Guarded
                     // inside `start_prefetch` -- a second page must not
                     // rebuild the queue.
-                    sender.input(Msg::PrefetchFolderBodies);
+                    if std::mem::take(&mut self.page_refresh_pending) {
+                        self.refresh_list_keeping_place(&sender);
+                    } else if first {
+                        sender.input(Msg::PrefetchFolderBodies);
+                    }
+                }
+            }
+            Msg::NotificationsLoaded {
+                account_id,
+                seeded,
+                result,
+            } => {
+                let again = self.notification_reads.finish(&account_id);
+                if self
+                    .accounts_cache
+                    .iter()
+                    .any(|account| account.id == account_id)
+                {
+                    if let Ok(snapshot) = result {
+                        self.apply_notifications(&account_id, seeded, snapshot);
+                    }
+                    if again {
+                        self.notify_new_mail(&account_id, &sender);
+                    }
                 }
             }
             Msg::NavLoaded {
@@ -16458,6 +16599,8 @@ impl SimpleComponent for App {
                 message,
             } => {
                 if gen == self.threads_gen {
+                    self.page_load.finish(gen);
+                    self.page_failed = true;
                     // T-105: an in-place refresh never emptied the model.
                     // A folder switch (T-121) hid the previous rows behind
                     // the skeleton -- those have to go or the empty state
@@ -16476,6 +16619,9 @@ impl SimpleComponent for App {
                     self.list_ready = true;
                     self.fix_selection_after_load(&sender);
                     self.show_toast(&message, &sender);
+                    if std::mem::take(&mut self.page_refresh_pending) {
+                        self.refresh_list_keeping_place(&sender);
+                    }
                 }
             }
             // T-080: `gen` guards against a lookup for a message the user
@@ -16500,11 +16646,13 @@ impl SimpleComponent for App {
                 result,
             } => {
                 if body_reply_is_current(self.body_gen, gen) {
+                    self.body_lookup.finish(gen);
                     self.apply_body_lookup(message_id, result, &sender);
                 }
             }
             Msg::BodyPrepared { gen, prepared } => {
                 if body_reply_is_current(self.body_gen, gen) {
+                    self.body_prepare.finish(gen);
                     self.apply_prepared_body(prepared, &sender);
                 }
             }
@@ -17849,7 +17997,7 @@ mod tests {
         let src = include_str!("shell.rs");
         let notify = extract_brace_body(
             src,
-            "fn notify_new_mail(&mut self, account_id: &AccountId) {",
+            "fn apply_notifications(\n        &mut self,\n        account_id: &AccountId,",
         );
         assert!(
             notify.contains("application.send_notification(Some(&payload.id), &notification);")
@@ -18000,7 +18148,7 @@ mod tests {
         let src = include_str!("shell.rs");
         let notify = extract_brace_body(
             src,
-            "fn notify_new_mail(&mut self, account_id: &AccountId) {",
+            "fn apply_notifications(\n        &mut self,\n        account_id: &AccountId,",
         );
         let marked = notify
             .find(
@@ -18159,12 +18307,37 @@ mod tests {
         );
         let play = extract_brace_body(
             src,
-            "fn play_sound(&mut self, name: &str, bytes: &'static [u8]) {",
+            "fn play_sound(&mut self, name: &'static str, bytes: &'static [u8]) {",
         );
         assert!(
             play.contains("unpacked_sound(name, bytes)")
                 && play.contains("gtk::MediaFile::for_filename(&path)"),
             "the sound must be played from the file it was unpacked into"
+        );
+    }
+
+    /// T-184. Every new `MediaFile` leaks a GStreamer GL context (~15 fds,
+    /// two threads); one per chime ran the process out of descriptors.
+    #[test]
+    fn a_sound_player_is_created_once_and_rewound() {
+        let src = include_str!("shell.rs");
+        let play = extract_brace_body(
+            src,
+            "fn play_sound(&mut self, name: &'static str, bytes: &'static [u8]) {",
+        );
+        let create = play
+            .find("gtk::MediaFile::for_filename")
+            .expect("player creation");
+        let guard = play
+            .find("if !self.sound_players.contains_key(name)")
+            .expect("creation must be guarded by the per-sound cache");
+        assert!(
+            guard < create,
+            "a player must only be created on a cache miss"
+        );
+        assert!(
+            play.contains("media.seek(0)"),
+            "a cached player must be rewound before it plays again"
         );
     }
 
@@ -19873,6 +20046,7 @@ mod tests {
                 account_id: AccountId("a1".to_string()),
                 folder_id: "inbox".to_string(),
                 ok: true,
+                changed: true,
                 error: None,
             },
             &mut pending,
@@ -19899,6 +20073,7 @@ mod tests {
                     account_id: AccountId("a1".to_string()),
                     folder_id: "inbox".to_string(),
                     ok,
+                    changed: true,
                     error: None,
                 },
                 &mut failing,
@@ -19918,6 +20093,83 @@ mod tests {
                 },
                 "FolderSynced {{ ok: {ok} }} must repaint quietly"
             );
+        }
+    }
+
+    #[test]
+    fn unchanged_folder_click_keeps_ready_or_pending_view_but_failure_can_retry() {
+        assert!(same_folder_needs_no_load("inbox", "inbox", true, false));
+        assert!(same_folder_needs_no_load("inbox", "inbox", false, true));
+        assert!(!same_folder_needs_no_load("inbox", "inbox", false, false));
+        assert!(!same_folder_needs_no_load("inbox", "sent", true, true));
+    }
+
+    #[test]
+    fn unchanged_sync_clears_activity_without_reloading_mail() {
+        let event = SyncEvent::FolderSynced {
+            account_id: AccountId("a".into()),
+            folder_id: "inbox".into(),
+            ok: true,
+            changed: false,
+            error: None,
+        };
+        assert!(!sync_event_reloads_list(&event));
+        let effect = sync_event_effect(event, &mut HashSet::new(), &[]);
+        assert!(!effect.refresh);
+        assert!(effect.toast.is_none());
+        assert_eq!(
+            effect.syncing,
+            Some((AccountId("a".into()), "inbox".into(), false))
+        );
+    }
+
+    #[test]
+    fn duplicate_body_completions_never_hide_a_ready_letter_or_repeat_local_work() {
+        let ready = BodyState::Ready(PreparedBody::Plain {
+            text: "Already readable".into(),
+            attachments: 0,
+        });
+        for _ in 0..100 {
+            assert!(!body_ready_needs_action(true, &ready, false));
+            assert!(!body_ready_needs_action(true, &BodyState::Loading, true));
+            assert!(!body_ready_needs_action(false, &BodyState::Loading, false));
+        }
+        assert!(body_ready_needs_action(true, &BodyState::Loading, false));
+        assert!(body_ready_needs_action(
+            true,
+            &BodyState::Unavailable,
+            false
+        ));
+        assert!(body_ready_needs_action(true, &BodyState::Error, false));
+        assert!(!body_ready_needs_action(true, &BodyState::Idle, false));
+    }
+
+    #[test]
+    fn notification_background_read_handles_new_and_existing_empty_accounts() {
+        let mut core = Core::memory().unwrap();
+        let account = core
+            .add_account(
+                &gmail_form("reader@example.test"),
+                "fixture",
+                &NoProbeConnector,
+            )
+            .unwrap();
+        let reader = Arc::new(Mutex::new(core));
+        for after in [None, Some(0)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            spawn_notification_read(
+                Arc::clone(&reader),
+                account.clone(),
+                after,
+                20,
+                move |result| {
+                    tx.send(result).unwrap();
+                },
+            );
+            let snapshot = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(snapshot.count, 0);
+            assert_eq!(snapshot.watermark, 0);
+            assert!(snapshot.candidates.is_empty());
         }
     }
 
@@ -19980,12 +20232,14 @@ mod tests {
             account_id: account_id.clone(),
             folder_id: "inbox".to_string(),
             ok: true,
+            changed: true,
             error: None,
         }));
         assert!(!sync_event_reloads_list(&SyncEvent::FolderSynced {
             account_id,
             folder_id: "inbox".to_string(),
             ok: false,
+            changed: true,
             error: None,
         }));
     }
@@ -21050,7 +21304,7 @@ mod tests {
         let src = include_str!("shell.rs");
         let body = extract_brace_body(
             src,
-            "fn spawn_prepare(&self, bytes: Vec<u8>, sender: &ComponentSender<Self>) {",
+            "fn spawn_prepare(&mut self, bytes: Vec<u8>, sender: &ComponentSender<Self>) {",
         );
         assert!(
             body.contains("current_prepare_opts"),
@@ -21522,6 +21776,7 @@ mod tests {
             "expanded_message_id",
             "reset_body",
             "body_message_id",
+            "body_raw",
             "body_gen",
             // T-109: a different message is a fresh backoff ladder, and
             // resetting a counter is exactly the kind of local bookkeeping
@@ -24662,10 +24917,12 @@ mod tests {
             ready
                 .matches("self.repaint_row_for_body(&message_id, sender);")
                 .count(),
-            2,
-            "both bodies repaint their own card: the warmed-up one and the \
-             one the reader opened, whose row was bound before the snippet \
-             existed"
+            1,
+            "one common repaint serves warm-up and the open letter, without repainting it twice"
+        );
+        assert!(
+            ready.find("self.repaint_row_for_body(").unwrap()
+                < ready.find("body_ready_needs_action(").unwrap()
         );
         assert!(
             !ready.contains("sync_refresh_reload_list"),

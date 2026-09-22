@@ -698,6 +698,14 @@ impl<R: Reauthenticate<ImapMailProvider<Core>>> MailSession
 /// `#[cfg(test)]` module.
 pub trait ProviderFactory: Send {
     fn connect(&mut self, account: &AccountId) -> Result<Box<dyn MailSession>, ConnectError>;
+
+    /// T-184: an independent factory for a push watcher's own `IDLE`
+    /// connection (`crate::push`). `None` -- the default, and every test
+    /// fake -- means no watchers: the worker alone slices `IDLE` between
+    /// accounts, exactly as before T-184.
+    fn push_factory(&self) -> Option<Box<dyn ProviderFactory>> {
+        None
+    }
 }
 
 /// Where [`ImapProviderFactory::connect`] gets a [`TokenRefresh`] for a
@@ -894,6 +902,14 @@ impl ImapProviderFactory {
 }
 
 impl ProviderFactory for ImapProviderFactory {
+    fn push_factory(&self) -> Option<Box<dyn ProviderFactory>> {
+        Some(Box::new(ImapProviderFactory {
+            db_path: self.db_path.clone(),
+            secrets: Arc::clone(&self.secrets),
+            oauth: Box::new(LiveOauthClientSource),
+        }))
+    }
+
     fn connect(&mut self, account: &AccountId) -> Result<Box<dyn MailSession>, ConnectError> {
         let locator = Core::open(&self.db_path).map_err(core_err_to_connect)?;
         let saved = locator

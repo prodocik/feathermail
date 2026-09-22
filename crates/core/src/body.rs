@@ -496,16 +496,14 @@ impl Core {
         Ok(())
     }
 
-    /// T-134: recompute up to `limit` queued snippets from the cached MIME
-    /// bodies they were built from, and drop those rows from the queue.
+    /// T-134 / T-182: recompute up to `limit` queued snippets from the
+    /// cached MIME bodies they were built from, and drop those rows from
+    /// the queue.
     ///
-    /// The owner: "в карточке письма в некоторых письмах где есть картинки
-    /// пишет &&&&&&&& за тем текст письма". `preview::html_to_text`
-    /// collected entities *inside* tags, so an image URL's `&`-separated
-    /// tracking parameters emptied into the preview. That parser is fixed,
-    /// but a snippet is a stored projection: rows written by the broken one
-    /// stay broken until something recomputes them. `Database::migrate`'s
-    /// v26 block queues the damaged rows; this drains the queue.
+    /// A snippet is a stored projection: rows written by a broken preview
+    /// extractor stay broken until something recomputes them.
+    /// `Database::migrate` queues the damaged rows (v26 ampersand runs,
+    /// v30 leftover CSS/HTML); this drains the queue.
     ///
     /// Bounded and drained by the background worker for the same reason
     /// [`Core::index_pending_batch`] is (see `crates/service`'s worker doc):
@@ -1502,6 +1500,36 @@ mod tests {
         assert_eq!(thread_snippet, "Hello from the cached body");
     }
 
+    /// T-182. A newsletter's stylesheet used to become the list-card
+    /// snippet because `html_to_text` treated `<style>` contents as text.
+    #[test]
+    fn store_body_preview_is_the_letter_not_the_stylesheet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_message("m1", 0);
+        let id = MessageId("m1".into());
+        let contents = concat!(
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><head><style>.wrapper{font-family:Helvetica;margin:0}</style></head>",
+            "<body><p>Invoice attached, due Friday</p></body></html>",
+        )
+        .as_bytes();
+
+        core.store_body(&id, dir.path(), contents).unwrap();
+
+        let snippet: String = core
+            .db
+            .conn()
+            .query_row("SELECT snippet FROM messages WHERE id = 'm1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            !snippet.contains("font-family"),
+            "CSS must not be stored as the card preview, got {snippet:?}"
+        );
+        assert_eq!(snippet, "Invoice attached, due Friday");
+    }
+
     /// `mail.db` is deliberately opened 0600 (`feathermail_db`'s
     /// `chmod_owner_rw`, guarded by its own `db_file_is_owner_rw_only`
     /// test); the cached RFC822 body sitting right next to it under the
@@ -1801,6 +1829,68 @@ mod tests {
         assert_eq!(
             thread_snippet, message_snippet,
             "the list shows the thread projection, so it has to be repaired too"
+        );
+    }
+
+    /// T-182. A stored snippet that is a stylesheet plus the letter has to
+    /// become just the letter, and the thread row has to follow.
+    #[test]
+    fn a_queued_css_snippet_is_recomputed_from_the_cached_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core_with_message("m1", 0);
+        let id = MessageId("m1".into());
+        let raw = concat!(
+            "Content-Type: text/html\r\n\r\n",
+            "<style>.wrapper{font-family:Helvetica}</style><p>Real text</p>"
+        )
+        .as_bytes();
+        core.store_body(&id, dir.path(), raw).unwrap();
+        core.db
+            .conn()
+            .execute(
+                "UPDATE messages SET snippet = '.wrapper { font-family: Helvetica } Real text' \
+                 WHERE id = 'm1';",
+                [],
+            )
+            .unwrap();
+        core.db
+            .conn()
+            .execute("INSERT INTO snippet_repairs (message_id) VALUES ('m1')", [])
+            .unwrap();
+        core.db
+            .conn()
+            .execute(
+                "UPDATE threads SET snippet = '.wrapper { font-family: Helvetica } Real text'",
+                [],
+            )
+            .unwrap();
+
+        let result = core
+            .repair_snippet_batch(dir.path(), DEFAULT_SNIPPET_REPAIR_BATCH)
+            .unwrap();
+        assert_eq!(result.repaired, 1);
+        assert_eq!(result.remaining, 0);
+
+        let snippet: String = core
+            .db
+            .conn()
+            .query_row("SELECT snippet FROM messages WHERE id = 'm1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            !snippet.contains("font-family"),
+            "CSS must leave the card, got {snippet:?}"
+        );
+        assert_eq!(snippet, "Real text");
+        let thread_snippet: String = core.db.conn().query_row(
+            "SELECT t.snippet FROM threads t JOIN messages m ON m.thread_id = t.id WHERE m.id = 'm1'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            thread_snippet, snippet,
+            "the list projection is repaired too"
         );
     }
 

@@ -502,36 +502,18 @@ impl Core {
             stmt.query_row(p.as_slice(), |row| row.get::<_, i64>(0))
                 .map_err(sql_err)? as usize
         };
-        let mut page_sql = format!(
+        let page_sql = format!(
             "SELECT {THREAD_COLUMNS} FROM {page_source} {THREAD_LATEST_JOIN} WHERE {where_sql}"
         );
-        if let Some(cur) = &q.after {
-            page_sql.push_str(" AND (t.date < ? OR (t.date = ? AND t.id < ?))");
-            binds.push(Box::new(cur.date));
-            binds.push(Box::new(cur.date));
-            binds.push(Box::new(cur.id.as_str().to_string()));
-        }
-        page_sql.push_str(" ORDER BY t.date DESC, t.id DESC LIMIT ?");
-        binds.push(Box::new(limit as i64 + 1));
-        let mut stmt = conn.prepare(&page_sql).map_err(sql_err)?;
-        let p: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b.as_ref()).collect();
-        let mut threads = stmt
-            .query_map(p.as_slice(), map_thread)
-            .map_err(sql_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_err)?;
-        let next = if threads.len() > limit {
-            threads.truncate(limit);
-            threads.last().map(ThreadCursor::of)
-        } else {
-            None
-        };
-        Ok(ThreadPage {
-            threads,
-            next,
-            prev: None,
+        fetch_thread_page(
+            conn,
+            page_sql,
+            binds,
+            q.after.as_ref(),
+            q.before.as_ref(),
+            limit,
             total,
-        })
+        )
     }
 
     /// T-108: one page of the unified mailbox -- the same folder read
@@ -551,42 +533,24 @@ impl Core {
         let conn = self.db.conn();
         let filter = thread_filter_sql(q.filter);
         let where_sql = format!("{rest} AND {filter}");
-        let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let total: usize = {
             let sql = format!("SELECT COUNT(*) FROM threads t WHERE {where_sql}");
             conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
                 .map_err(sql_err)? as usize
         };
-        let mut page_sql = format!(
+        let page_sql = format!(
             "SELECT {THREAD_COLUMNS} FROM threads t {THREAD_LATEST_JOIN} WHERE {where_sql}"
         );
-        if let Some(cur) = &q.after {
-            page_sql.push_str(" AND (t.date < ? OR (t.date = ? AND t.id < ?))");
-            binds.push(Box::new(cur.date));
-            binds.push(Box::new(cur.date));
-            binds.push(Box::new(cur.id.as_str().to_string()));
-        }
-        page_sql.push_str(" ORDER BY t.date DESC, t.id DESC LIMIT ?");
-        binds.push(Box::new(limit as i64 + 1));
-        let mut stmt = conn.prepare(&page_sql).map_err(sql_err)?;
-        let p: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b.as_ref()).collect();
-        let mut threads = stmt
-            .query_map(p.as_slice(), map_thread)
-            .map_err(sql_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_err)?;
-        let next = if threads.len() > limit {
-            threads.truncate(limit);
-            threads.last().map(ThreadCursor::of)
-        } else {
-            None
-        };
-        Ok(ThreadPage {
-            threads,
-            next,
-            prev: None,
+        fetch_thread_page(
+            conn,
+            page_sql,
+            binds,
+            q.after.as_ref(),
+            q.before.as_ref(),
+            limit,
             total,
-        })
+        )
     }
 
     /// T-108: the unified mailbox's sidebar -- four rows, counts summed
@@ -3651,6 +3615,113 @@ fn thread_page_source(bind_folder: bool) -> &'static str {
     }
 }
 
+/// T-183: one page of a date-DESC thread list, walking either older
+/// (`after`) or newer (`before`). The two bounds are mutually exclusive.
+fn fetch_thread_page(
+    conn: &rusqlite::Connection,
+    mut page_sql: String,
+    mut binds: Vec<Box<dyn rusqlite::ToSql>>,
+    after: Option<&ThreadCursor>,
+    before: Option<&ThreadCursor>,
+    limit: usize,
+    total: usize,
+) -> Result<ThreadPage, CoreError> {
+    let fetch_limit = i64::try_from(limit)
+        .ok()
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| CoreError::from_code(ErrorCode::InvalidArgument))?;
+    let scope_sql = page_sql.clone();
+    let scope_bind_count = binds.len();
+    let reverse = match (after, before) {
+        (Some(_), Some(_)) => return Err(CoreError::from_code(ErrorCode::InvalidArgument)),
+        (Some(cur), None) => {
+            page_sql.push_str(" AND (t.date < ? OR (t.date = ? AND t.id < ?))");
+            binds.push(Box::new(cur.date));
+            binds.push(Box::new(cur.date));
+            binds.push(Box::new(cur.id.as_str().to_string()));
+            false
+        }
+        (None, Some(cur)) => {
+            page_sql.push_str(" AND (t.date > ? OR (t.date = ? AND t.id > ?))");
+            binds.push(Box::new(cur.date));
+            binds.push(Box::new(cur.date));
+            binds.push(Box::new(cur.id.as_str().to_string()));
+            true
+        }
+        (None, None) => false,
+    };
+    if reverse {
+        page_sql.push_str(" ORDER BY t.date ASC, t.id ASC LIMIT ?");
+    } else {
+        page_sql.push_str(" ORDER BY t.date DESC, t.id DESC LIMIT ?");
+    }
+    binds.push(Box::new(fetch_limit));
+    let mut stmt = conn.prepare(&page_sql).map_err(sql_err)?;
+    let p: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b.as_ref()).collect();
+    let mut threads = stmt
+        .query_map(p.as_slice(), map_thread)
+        .map_err(sql_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_err)?;
+    if reverse {
+        threads.reverse();
+    }
+    let overflow = threads.len() > limit;
+    if overflow {
+        if reverse {
+            threads.remove(0);
+        } else {
+            threads.truncate(limit);
+        }
+    }
+    // A backward page still has older neighbours. Check against the same
+    // filtered scope, not the cursor row (which may since have been deleted).
+    let has_neighbour = |thread: &Thread, comparison: &str| -> Result<bool, CoreError> {
+        let sql = format!(
+            "SELECT EXISTS({scope_sql} AND (t.date {comparison} ? OR \
+             (t.date = ? AND t.id {comparison} ?)))"
+        );
+        let id = thread.id.as_str();
+        let mut params: Vec<&dyn rusqlite::ToSql> = binds[..scope_bind_count]
+            .iter()
+            .map(|b| b.as_ref())
+            .collect();
+        params.extend([&thread.date as &dyn rusqlite::ToSql, &thread.date, &id]);
+        conn.query_row(&sql, params.as_slice(), |row| row.get(0))
+            .map_err(sql_err)
+    };
+    let next = if reverse {
+        match threads.last() {
+            Some(thread) if has_neighbour(thread, "<")? => Some(ThreadCursor::of(thread)),
+            _ => None,
+        }
+    } else if overflow {
+        threads.last().map(ThreadCursor::of)
+    } else {
+        None
+    };
+    let prev = if reverse {
+        if overflow {
+            threads.first().map(ThreadCursor::of)
+        } else {
+            None
+        }
+    } else if after.is_some() {
+        match threads.first() {
+            Some(thread) if has_neighbour(thread, ">")? => Some(ThreadCursor::of(thread)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(ThreadPage {
+        threads,
+        next,
+        prev,
+        total,
+    })
+}
+
 /// SQL predicate for the four fixed Filter chips from D36. This accepts a
 /// closed enum rather than text, so no user-controlled value reaches SQL.
 fn thread_filter_sql(filter: ThreadFilter) -> &'static str {
@@ -5148,6 +5219,7 @@ mod tests {
                 kind: FolderKind::Inbox,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: LIST_PAGE,
             })
             .unwrap();
@@ -5186,6 +5258,7 @@ mod tests {
                 kind: FolderKind::Sent,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: LIST_PAGE,
             })
             .unwrap();
@@ -5223,6 +5296,7 @@ mod tests {
                 kind,
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: LIST_PAGE,
             });
             assert!(refused.is_err(), "{kind:?} is not part of the merged view");
@@ -5825,6 +5899,7 @@ mod tests {
             folder_id: FolderId("inbox".into()),
             filter: ThreadFilter::All,
             after: None,
+            before: None,
             limit: 64,
         };
         let listed = core.list_threads(query).unwrap();
@@ -5925,6 +6000,7 @@ mod tests {
                 folder_id: FolderId("inbox".into()),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 64,
             })
             .unwrap();
@@ -5936,6 +6012,7 @@ mod tests {
                 folder_id: FolderId("archive".into()),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 64,
             })
             .unwrap();
@@ -6417,6 +6494,7 @@ mod tests {
                 folder_id: FolderId("inbox".into()),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 1,
             })
             .unwrap();
@@ -6430,11 +6508,212 @@ mod tests {
                 folder_id: FolderId("inbox".into()),
                 filter: ThreadFilter::All,
                 after: first.next,
+                before: None,
                 limit: 1,
             })
             .unwrap();
         assert_eq!(second.threads[0].id.as_str(), "t2");
         assert!(second.next.is_none());
+        assert_eq!(
+            second.prev.as_ref().map(|c| c.id.as_str()),
+            Some("t2"),
+            "an after-page names its newest row so the shell can walk back up"
+        );
+    }
+
+    /// T-183: `before` is the missing half of date-DESC paging. From the
+    /// older row, one page of newer mail is the original first page, and a
+    /// first page has no `prev` because it is already at the top.
+    #[test]
+    fn list_threads_before_cursor_walks_toward_newer_mail() {
+        let core = Core::memory().unwrap();
+        seed(&core);
+        let first = core
+            .list_threads(ListThreadsQuery {
+                account_id: john(),
+                folder_id: FolderId("inbox".into()),
+                filter: ThreadFilter::All,
+                after: None,
+                before: None,
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(first.threads[0].id.as_str(), "t1");
+        let older = core
+            .list_threads(ListThreadsQuery {
+                account_id: john(),
+                folder_id: FolderId("inbox".into()),
+                filter: ThreadFilter::All,
+                after: first.next.clone(),
+                before: None,
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(older.threads[0].id.as_str(), "t2");
+        let newer = core
+            .list_threads(ListThreadsQuery {
+                account_id: john(),
+                folder_id: FolderId("inbox".into()),
+                filter: ThreadFilter::All,
+                after: None,
+                before: older.threads.first().map(ThreadCursor::of),
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(newer.threads[0].id.as_str(), "t1");
+        assert!(
+            newer.prev.is_none(),
+            "t1 is the newest inbox row, so there is nothing further up"
+        );
+        assert_eq!(newer.next, first.next, "the return page can go older again");
+    }
+
+    #[test]
+    fn list_threads_rejects_after_and_before_together() {
+        let core = Core::memory().unwrap();
+        seed(&core);
+        let err = core
+            .list_threads(ListThreadsQuery {
+                account_id: john(),
+                folder_id: FolderId("inbox".into()),
+                filter: ThreadFilter::All,
+                after: Some(ThreadCursor {
+                    date: 1,
+                    id: ThreadId("t1".into()),
+                }),
+                before: Some(ThreadCursor {
+                    date: 1,
+                    id: ThreadId("t1".into()),
+                }),
+                limit: 1,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn bidirectional_pages_keep_ties_filters_and_account_scope() {
+        let core = Core::memory().unwrap();
+        seed(&core);
+        let conn = core.db.conn();
+        conn.execute_batch(
+            "UPDATE threads SET unread = 0;
+             INSERT INTO accounts (id, name, email, provider, created_at, updated_at)
+             VALUES ('jane', 'Jane', 'jane@example.test', 'generic', 0, 0);
+             INSERT INTO folders (id, account_id, name, kind)
+             VALUES ('jane:inbox', 'jane', 'Inbox', 'inbox');
+             INSERT INTO threads (id, account_id, folder_id, subject, snippet, date, unread)
+             VALUES ('foreign', 'jane', 'jane:inbox', 'Example', '', 100, 1),
+                    ('wrong-folder', 'john', 'work', 'Example', '', 100, 1);",
+        )
+        .unwrap();
+        for i in 0..7 {
+            conn.execute(
+                "INSERT INTO threads (id, account_id, folder_id, subject, snippet, date, unread)
+                 VALUES (?1, 'john', 'inbox', 'Example', '', 100, 1)",
+                params![format!("same-date-{i}")],
+            )
+            .unwrap();
+        }
+        for unified in [false, true] {
+            let query = |after, before, limit| {
+                if unified {
+                    core.list_unified_threads(UnifiedThreadsQuery {
+                        kind: FolderKind::Inbox,
+                        filter: ThreadFilter::Unread,
+                        after,
+                        before,
+                        limit,
+                    })
+                } else {
+                    core.list_threads(ListThreadsQuery {
+                        account_id: john(),
+                        folder_id: FolderId("inbox".into()),
+                        filter: ThreadFilter::Unread,
+                        after,
+                        before,
+                        limit,
+                    })
+                }
+            };
+            let all = query(None, None, 20).unwrap();
+            assert_eq!(all.total, if unified { 8 } else { 7 });
+            assert!(all.threads.iter().all(|t| t.unread()));
+            assert!(!all.threads.iter().any(|t| t.id.as_str() == "wrong-folder"));
+            if !unified {
+                assert!(all.threads.iter().all(|t| t.account_id == john()));
+            }
+            let mut pages = vec![query(None, None, 3).unwrap()];
+            while let Some(next) = pages.last().unwrap().next.clone() {
+                assert!(pages.len() < 4, "pagination must terminate");
+                pages.push(query(Some(next), None, 3).unwrap());
+            }
+            let actual: Vec<_> = pages.iter().flat_map(|p| p.threads.clone()).collect();
+            assert_eq!(actual, all.threads, "no skipped or duplicate tied ids");
+            let mut page = pages.last().unwrap().clone();
+            for expected in pages[..pages.len() - 1].iter().rev() {
+                let newer = query(None, page.prev.clone(), 3).unwrap();
+                assert_eq!(&newer, expected);
+                let back = query(newer.next.clone(), None, 3).unwrap();
+                assert_eq!(back, page, "direction changes preserve both neighbours");
+                page = newer;
+            }
+            assert!(page.prev.is_none());
+            let cursor = ThreadCursor::of(&page.threads[0]);
+            assert_eq!(
+                query(Some(cursor.clone()), Some(cursor), 3)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+            );
+            assert_eq!(
+                query(None, None, usize::MAX).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_paging_handles_a_deleted_cursor_and_empty_ranges() {
+        let core = Core::memory().unwrap();
+        seed(&core);
+        let query = |after, before| {
+            core.list_threads(ListThreadsQuery {
+                account_id: john(),
+                folder_id: FolderId("inbox".into()),
+                filter: ThreadFilter::All,
+                after,
+                before,
+                limit: 1,
+            })
+        };
+        let first = query(None, None).unwrap();
+        let second = query(first.next.clone(), None).unwrap();
+        core.db
+            .conn()
+            .execute("DELETE FROM threads WHERE id = 't2'", [])
+            .unwrap();
+        let newer = query(None, second.prev).unwrap();
+        assert_eq!(newer.threads, first.threads);
+        assert!(newer.prev.is_none());
+        assert!(
+            newer.next.is_none(),
+            "the deleted cursor is not an older neighbour"
+        );
+        let empty = query(None, newer.threads.first().map(ThreadCursor::of)).unwrap();
+        assert!(empty.threads.is_empty());
+        assert!(empty.prev.is_none() && empty.next.is_none());
+        let after_deleted_newest = first.next;
+        core.db
+            .conn()
+            .execute("UPDATE threads SET id = 'older', date = 1", [])
+            .unwrap();
+        let page = query(after_deleted_newest, None).unwrap();
+        assert_eq!(page.threads.len(), 1);
+        assert!(
+            page.prev.is_none(),
+            "an after cursor does not prove newer rows still exist"
+        );
     }
 
     /// D15 has to constrain the SQL `Core::list_threads` actually builds,
@@ -6507,6 +6786,7 @@ mod tests {
             folder_id: FolderId("inbox".into()),
             filter,
             after: None,
+            before: None,
             limit: 1,
         };
 
@@ -7623,6 +7903,7 @@ mod tests {
                 folder_id: FolderId("inbox".into()),
                 filter: ThreadFilter::All,
                 after: None,
+                before: None,
                 limit: 64,
             })
             .unwrap();
