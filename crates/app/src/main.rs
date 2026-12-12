@@ -12,6 +12,7 @@ mod loading;
 mod mail_writer;
 mod msg;
 mod nav;
+mod popup;
 mod rows;
 mod secret_store;
 mod selection;

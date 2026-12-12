@@ -64,8 +64,19 @@ pub(crate) struct PushState {
 }
 
 impl PushState {
+    #[cfg(test)]
     pub(crate) fn next_pushed(&self) -> Option<AccountId> {
-        self.pushed.lock().ok().and_then(|q| q.front().cloned())
+        self.next_pushed_matching(|_| true)
+    }
+
+    pub(crate) fn next_pushed_matching(
+        &self,
+        eligible: impl Fn(&AccountId) -> bool,
+    ) -> Option<AccountId> {
+        self.pushed
+            .lock()
+            .ok()
+            .and_then(|q| q.iter().find(|id| eligible(id)).cloned())
     }
 
     pub(crate) fn finish_pushed(&self, account_id: &AccountId) {

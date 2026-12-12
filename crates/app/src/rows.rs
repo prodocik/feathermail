@@ -679,9 +679,7 @@ pub(crate) fn display_subject(subject: &str) -> String {
 pub(crate) fn menu_item(label: &str) -> gtk::Button {
     let item = gtk::Button::new();
     item.add_css_class("ghost");
-    let text = gtk::Label::new(Some(label));
-    text.set_xalign(0.0);
-    text.set_hexpand(true);
+    let text = crate::popup::label(label);
     item.set_child(Some(&text));
     item
 }

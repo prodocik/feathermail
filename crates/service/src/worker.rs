@@ -613,10 +613,14 @@ impl PendingFetch {
 /// loads. A click (`Body`) or an attachment download outranks a warm-up;
 /// only when nothing foreground is waiting does the queue stay FIFO.
 fn preferred_pending_account(queue: &VecDeque<PendingFetch>) -> Option<AccountId> {
+    preferred_foreground_account(queue)
+        .or_else(|| queue.front().map(|request| request.account_id().clone()))
+}
+
+fn preferred_foreground_account(queue: &VecDeque<PendingFetch>) -> Option<AccountId> {
     queue
         .iter()
         .find(|request| request.is_foreground())
-        .or_else(|| queue.front())
         .map(|request| request.account_id().clone())
 }
 
@@ -924,6 +928,32 @@ struct ScheduleSnapshot {
     now: i64,
     view: Viewport,
     power: PowerState,
+    priority: SyncPriority,
+}
+
+/// Shared arrivals remain live while a single folder pass is on the wire.
+/// Connection deadlines are fixed for the duration of that pass.
+#[derive(Default)]
+struct SyncPriority {
+    refresh_accounts: Arc<Mutex<VecDeque<AccountId>>>,
+    push: PushState,
+    connect_backoff: HashMap<String, (u32, i64)>,
+}
+
+impl SyncPriority {
+    fn should_yield(&self, current: &AccountId, now: i64) -> bool {
+        self.refresh_accounts
+            .lock()
+            .ok()
+            .and_then(|pending| pending.front().cloned())
+            .is_some_and(|id| id != *current)
+            || self
+                .push
+                .next_pushed_matching(|id| {
+                    id != current && connect_due(&self.connect_backoff, id, now)
+                })
+                .is_some()
+    }
 }
 
 impl ScheduleSnapshot {
@@ -934,7 +964,11 @@ impl ScheduleSnapshot {
     /// exactly pre-T-090 behavior -- rather than crashing the loop (the
     /// only writer is the handle, and nothing here panics with the lock
     /// held, so this is belt-and-braces, not a real path).
-    fn capture(now: i64, sources: &SchedulerSources) -> Self {
+    fn capture(
+        now: i64,
+        sources: &SchedulerSources,
+        connect_backoff: &HashMap<String, (u32, i64)>,
+    ) -> Self {
         let view = sources
             .viewport
             .lock()
@@ -950,7 +984,16 @@ impl ScheduleSnapshot {
             // No source today either (NetworkManager D-Bus).
             network_metered: false,
         };
-        Self { now, view, power }
+        Self {
+            now,
+            view,
+            power,
+            priority: SyncPriority {
+                refresh_accounts: Arc::clone(&sources.refresh_accounts),
+                push: sources.push.clone(),
+                connect_backoff: connect_backoff.clone(),
+            },
+        }
     }
 
     fn focus(&self) -> Focus<'_> {
@@ -980,6 +1023,14 @@ fn finish_refresh_account(sources: &SchedulerSources, account_id: &AccountId) {
             pending.pop_front();
         }
     }
+}
+
+fn next_pushed_account(
+    push: &PushState,
+    backoff: &HashMap<String, (u32, i64)>,
+    now: i64,
+) -> Option<AccountId> {
+    push.next_pushed_matching(|id| connect_due(backoff, id, now))
 }
 
 /// Starts the background sync worker on its own thread (T-078, D12) and
@@ -1387,7 +1438,7 @@ fn run(
             // is *not* jumped to: its operation stays pending either
             // way, so preferring it here would retry the connect on
             // every pass -- exactly the hot loop D32 rules out.
-            let selected = preferred_pending_account(&pending_fetches.borrow())
+            let selected = preferred_foreground_account(&pending_fetches.borrow())
                 .or_else(|| {
                     core.next_due_operation_account(now)
                         .ok()
@@ -1396,12 +1447,8 @@ fn run(
                 })
                 .or_else(|| next_refresh_account(&sources))
                 // T-184: then an account whose watcher just heard a push.
-                .or_else(|| {
-                    sources
-                        .push
-                        .next_pushed()
-                        .filter(|id| connect_due(&connect_backoff, id, now))
-                })
+                .or_else(|| next_pushed_account(&sources.push, &connect_backoff, now))
+                .or_else(|| preferred_pending_account(&pending_fetches.borrow()))
                 // Any of the three jumps above skips `pick_account`, which
                 // is the only other place `account_count` is refreshed. On
                 // the very first pass it still holds its starting `1`, and
@@ -1544,6 +1591,23 @@ fn run(
             .expect("connected was just ensured Some above")
             .0
             .clone();
+        // A background cache fill must not keep the socket while a Send,
+        // explicit refresh or incoming push is waiting on another account.
+        // Foreground fetches retain their priority: a person is reading now.
+        if preferred_foreground_account(&pending_fetches.borrow()).is_none() {
+            let now = clock.now();
+            let wanted = core
+                .next_due_operation_account(now)
+                .ok()
+                .flatten()
+                .filter(|id| connect_due(&connect_backoff, id, now))
+                .or_else(|| next_refresh_account(&sources))
+                .or_else(|| next_pushed_account(&sources.push, &connect_backoff, now));
+            if wanted.is_some_and(|id| id != current_id) {
+                connected = None;
+                continue;
+            }
+        }
         let fetch_action = connected_fetch_action(&pending_fetches.borrow(), &current_id);
         match fetch_action {
             ConnectedFetch::SwitchAccount => {
@@ -1587,36 +1651,35 @@ fn run(
                     for (message_id, ok) in results {
                         events(SyncEvent::BodyReady { message_id, ok });
                     }
-                    continue;
+                } else {
+                    let what = match &request {
+                        PendingFetch::Body { message_id, .. } => format!("body {}", message_id.0),
+                        PendingFetch::Attachment { attachment_id, .. } => {
+                            format!("attachment {}", attachment_id.0)
+                        }
+                        PendingFetch::Warm { .. } => unreachable!("handled above"),
+                    };
+                    crate::bodylog!("fetch START {what} account={}", account_id.0);
+                    let ok = match &request {
+                        PendingFetch::Body { message_id, .. } => provider
+                            .open_one_body(&mut core, message_id, &bodies_dir)
+                            .is_ok(),
+                        PendingFetch::Attachment { attachment_id, .. } => provider
+                            .download_one_attachment(
+                                &mut core,
+                                account_id,
+                                attachment_id,
+                                &attachments_dir,
+                            )
+                            .is_ok(),
+                        PendingFetch::Warm { .. } => unreachable!("handled above"),
+                    };
+                    crate::bodylog!(
+                        "fetch DONE  {what} ok={ok} in {}ms",
+                        started.elapsed().as_millis()
+                    );
+                    request.emit_ready(events, ok);
                 }
-                let what = match &request {
-                    PendingFetch::Body { message_id, .. } => format!("body {}", message_id.0),
-                    PendingFetch::Attachment { attachment_id, .. } => {
-                        format!("attachment {}", attachment_id.0)
-                    }
-                    PendingFetch::Warm { .. } => unreachable!("handled above"),
-                };
-                crate::bodylog!("fetch START {what} account={}", account_id.0);
-                let ok = match &request {
-                    PendingFetch::Body { message_id, .. } => provider
-                        .open_one_body(&mut core, message_id, &bodies_dir)
-                        .is_ok(),
-                    PendingFetch::Attachment { attachment_id, .. } => provider
-                        .download_one_attachment(
-                            &mut core,
-                            account_id,
-                            attachment_id,
-                            &attachments_dir,
-                        )
-                        .is_ok(),
-                    PendingFetch::Warm { .. } => unreachable!("handled above"),
-                };
-                crate::bodylog!(
-                    "fetch DONE  {what} ok={ok} in {}ms",
-                    started.elapsed().as_millis()
-                );
-                request.emit_ready(events, ok);
-                continue;
             }
             ConnectedFetch::None => {}
         }
@@ -1637,9 +1700,9 @@ fn run(
         // T-184: same for a push another account's watcher heard -- unless
         // that account is serving a connect backoff, which would turn this
         // into a disconnect/reconnect loop against the current one.
-        if sources.push.next_pushed().is_some_and(|wanted| {
-            wanted != current_id && connect_due(&connect_backoff, &wanted, clock.now())
-        }) {
+        if next_pushed_account(&sources.push, &connect_backoff, clock.now())
+            .is_some_and(|wanted| wanted != current_id)
+        {
             connected = None;
             continue;
         }
@@ -1649,6 +1712,7 @@ fn run(
             .expect("connected was just ensured Some above");
 
         // Never plain `tick`: this provider speaks for `account_id` only.
+        core.set_now(clock.now());
         match core.tick_for_account(account_id, &mut **provider) {
             Ok(TickOutcome::Idle) => {
                 // `tick_for_account` said the operation queue is empty for
@@ -1663,10 +1727,17 @@ fn run(
                 // would schedule against a screen state that no longer
                 // holds. See `ScheduleSnapshot::capture` for the exact
                 // sourcing and the poisoned-lock fallback.
-                let schedule = ScheduleSnapshot::capture(clock.now(), &sources);
+                let schedule = ScheduleSnapshot::capture(clock.now(), &sources, &connect_backoff);
                 let forced = next_refresh_account(&sources).as_ref() == Some(account_id);
                 // T-184: a push names the Inbox, not whatever is on screen.
-                let pushed = !forced && sources.push.next_pushed().as_ref() == Some(account_id);
+                let pushed = !forced
+                    && next_pushed_account(&sources.push, &connect_backoff, schedule.now).as_ref()
+                        == Some(account_id);
+                // Claim before the network pass. A watcher can report another
+                // delivery while it is running; that push needs its own pass.
+                if pushed {
+                    sources.push.finish_pushed(account_id);
+                }
                 let step = if forced || pushed {
                     let open_folder = if pushed {
                         None
@@ -1696,9 +1767,6 @@ fn run(
                 };
                 if forced {
                     finish_refresh_account(&sources, account_id);
-                }
-                if pushed {
-                    sources.push.finish_pushed(account_id);
                 }
                 match step {
                     FolderSyncStep::Shutdown => return,
@@ -1732,6 +1800,16 @@ fn run(
                         }
                     }
                     FolderSyncStep::Idle { hint } => {
+                        // Requests already drained from `rx` cannot interrupt
+                        // IDLE again. Keep making bounded progress on them.
+                        if !pending_fetches.borrow().is_empty() {
+                            if preferred_pending_account(&pending_fetches.borrow())
+                                .is_some_and(|wanted| wanted != *account_id)
+                            {
+                                connected = None;
+                            }
+                            continue;
+                        }
                         // Neither the queue nor the folder scheduler has
                         // anything due right now for this account.
                         let retry_delay = known_delay.take();
@@ -2148,9 +2226,18 @@ fn sync_one_due_folder(
     // broke the round on FetchBody; a first-time backfill of tens of
     // thousands of headers is the same occupancy of the one socket,
     // just without a 30s ceiling.
+    // A routine backfill can wait between batches; a new arrival or
+    // manual refresh on another mailbox should get the shared socket.
+    // Forced passes keep their separate priority rather than cancelling
+    // each other when both a refresh and an Inbox push are pending.
+    let started = std::time::Instant::now();
     let is_cancelled = || {
         absorb_commands(rx, pending_fetches, &shutdown_seen);
+        let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
         sync_pass_should_yield(pending_fetches, &shutdown_seen)
+            || schedule
+                .priority
+                .should_yield(account_id, schedule.now.saturating_add(elapsed))
     };
 
     let outcome = run_one_folder_sync(
@@ -2208,7 +2295,21 @@ fn run_one_folder_sync(
     let (ok, reason, drop_session, changed) = match core.remote_folder(account_id, folder_id) {
         Ok(remote_name) => {
             let mut store = core.sync_store(account_id, folder_id);
-            match session.sync_one_folder(&mut store, &remote_name, now, is_cancelled) {
+            let started = std::time::Instant::now();
+            let should_yield = || {
+                if is_cancelled() {
+                    return true;
+                }
+                // A Send/mark can be queued while a large header backfill
+                // owns the session. Yield between batches to deliver it;
+                // keep future retry deadlines on their ordinary D32 timer.
+                let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
+                core.next_due_operation_account(now.saturating_add(elapsed))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            };
+            match session.sync_one_folder(&mut store, &remote_name, now, &should_yield) {
                 Ok(outcome) => (true, None, false, sync_outcome_changes_messages(&outcome)),
                 Err(err) => (
                     false,
@@ -3987,6 +4088,28 @@ mod tests {
         }
     }
 
+    struct PriorityBackfillFactory {
+        sync_started: Arc<AtomicU32>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProviderFactory for PriorityBackfillFactory {
+        fn connect(&mut self, account: &AccountId) -> Result<Box<dyn MailSession>, ConnectError> {
+            if account.as_str() == "aaa-backfill" {
+                Ok(Box::new(LongBackfillProvider {
+                    account: account.0.clone(),
+                    sync_started: Arc::clone(&self.sync_started),
+                    body_calls: Arc::new(Mutex::new(Vec::new())),
+                }))
+            } else {
+                Ok(Box::new(SyncSessionProvider {
+                    fail: false,
+                    calls: Arc::clone(&self.calls),
+                }))
+            }
+        }
+    }
+
     /// A [`MailSession`] double for a server that never supports `IMAP
     /// IDLE` at all (D30's `!caps.idle` case): every `idle_once` call
     /// returns immediately -- `idle_capable: false`,
@@ -4107,6 +4230,7 @@ mod tests {
             now,
             view: Viewport::default(),
             power: PowerState::default(),
+            priority: SyncPriority::default(),
         }
     }
 
@@ -4863,6 +4987,163 @@ mod tests {
         assert_eq!(
             applied,
             vec![("zzz-busy".to_string(), "t-zzz-busy".to_string())]
+        );
+    }
+
+    #[test]
+    fn background_warmups_do_not_drain_before_a_queued_operation() {
+        for warm_account in ["acc1", "acc2"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mail.db");
+            Core::open(&path).unwrap();
+            seed_account_folder_thread(&path, "acc1");
+            if warm_account == "acc2" {
+                seed_account_with_own_rows(&path, "acc2");
+            }
+            archive_t1(&path, "acc1");
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&events);
+            let mut handle = start_deferred(
+                &path,
+                BodyFetchFactory {
+                    unreachable: Vec::new(),
+                    fail_body: false,
+                    connects: Arc::new(Mutex::new(Vec::new())),
+                    body_calls: Arc::new(Mutex::new(Vec::new())),
+                    attachment_calls: Arc::new(Mutex::new(Vec::new())),
+                },
+                move |event| recorded.lock().unwrap().push(event),
+            );
+            for n in 0..3 {
+                handle.warm_bodies(
+                    AccountId(warm_account.into()),
+                    vec![MessageId(format!("warm-{n}"))],
+                );
+            }
+            handle.activate();
+            wait_until(
+                || {
+                    events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|e| matches!(e, SyncEvent::Acked { .. }))
+                },
+                Duration::from_secs(2),
+            );
+            handle.shutdown();
+            let seen = events.lock().unwrap();
+            let ack = seen
+                .iter()
+                .position(|e| matches!(e, SyncEvent::Acked { .. }))
+                .unwrap();
+            let preceding_warmups = seen[..ack]
+                .iter()
+                .filter(|e| matches!(e, SyncEvent::BodyReady { .. }))
+                .count();
+            assert!(
+                preceding_warmups <= 1,
+                "{warm_account}: warmups drained before the operation: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_warmups_give_due_incoming_sync_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        Core::open(&path).unwrap();
+        seed_account_with_due_folder(&path, "acc1", "inbox", "INBOX");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let mut handle = start_deferred(
+            &path,
+            SyncSessionFactory {
+                fail: Arc::new(AtomicBool::new(false)),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            move |event| recorded.lock().unwrap().push(event),
+        );
+        for n in 0..3 {
+            handle.warm_bodies(
+                AccountId("acc1".into()),
+                vec![MessageId(format!("warm-{n}"))],
+            );
+        }
+        handle.activate();
+        wait_until(
+            || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, SyncEvent::FolderSynced { .. }))
+            },
+            Duration::from_secs(2),
+        );
+        handle.shutdown();
+        let seen = events.lock().unwrap();
+        let synced = seen
+            .iter()
+            .position(|e| matches!(e, SyncEvent::FolderSynced { .. }))
+            .unwrap();
+        let preceding_warmups = seen[..synced]
+            .iter()
+            .filter(|e| matches!(e, SyncEvent::BodyReady { .. }))
+            .count();
+        assert_eq!(
+            preceding_warmups, 1,
+            "one bounded warmup, then the due sync: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_queued_operation_yields_an_in_progress_header_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        Core::open(&path).unwrap();
+        seed_account_with_due_folder(&path, "acc1", "inbox", "INBOX");
+        seed_fetchable_header(&path, "acc1", "inbox", "to-archive", 1_000);
+        let started = Arc::new(AtomicU32::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let handle = start(
+            &path,
+            LongBackfillFactory {
+                sync_started: Arc::clone(&started),
+                body_calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            move |event| recorded.lock().unwrap().push(event),
+        );
+        wait_until(
+            || started.load(Ordering::SeqCst) > 0,
+            Duration::from_secs(2),
+        );
+        let mut core = Core::open(&path).unwrap();
+        core.dispatch(Command::Archive {
+            account_id: AccountId("acc1".into()),
+            thread_ids: vec![ThreadId("t-to-archive".into())],
+        })
+        .unwrap();
+        handle.wake();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SyncEvent::Acked { .. }))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.shutdown();
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SyncEvent::Acked { .. })),
+            "queued work must not wait for the full thirty-second backfill"
         );
     }
 
@@ -6212,6 +6493,135 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_push_received_during_sync_is_not_erased_by_that_sync_finishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        Core::open(&path).unwrap();
+        seed_account_with_due_folder(&path, "acc1", "acc1:inbox", "INBOX1");
+        let start_at = 1_700_000_000;
+        stamp_folder_last_sync_at(&path, "acc1", "acc1:inbox", start_at);
+        let push = PushState::default();
+        push.live.lock().unwrap().insert("acc1".into());
+        push.pushed
+            .lock()
+            .unwrap()
+            .push_back(AccountId("acc1".into()));
+        let push_during_sync = push.clone();
+        let clock = FakeClock::new(start_at);
+        let now = clock.shared_now();
+        let finished_at = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&finished_at);
+        let injected = AtomicBool::new(false);
+        let handle = start_with_push(
+            &path,
+            SyncSessionFactory {
+                fail: Arc::new(AtomicBool::new(false)),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            move |event| {
+                if matches!(event, SyncEvent::FolderSyncStarted { .. })
+                    && !injected.swap(true, Ordering::SeqCst)
+                {
+                    let mut pending = push_during_sync.pushed.lock().unwrap();
+                    if pending.is_empty() {
+                        pending.push_back(AccountId("acc1".into()));
+                    }
+                }
+                if matches!(event, SyncEvent::FolderSynced { .. }) {
+                    recorded.lock().unwrap().push(*now.lock().unwrap());
+                }
+            },
+            clock,
+            FixedPower(false),
+            push,
+        );
+        wait_until(
+            || finished_at.lock().unwrap().len() >= 2,
+            Duration::from_secs(2),
+        );
+        handle.shutdown();
+        let seen = finished_at.lock().unwrap();
+        assert_eq!(
+            &seen[..2],
+            &[start_at, start_at],
+            "the second push must run before the next poll: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_delayed_push_does_not_hide_a_ready_push_behind_it() {
+        let push = PushState::default();
+        let delayed = AccountId("delayed".into());
+        let ready = AccountId("ready".into());
+        push.pushed
+            .lock()
+            .unwrap()
+            .extend([delayed.clone(), ready.clone()]);
+        let backoff = HashMap::from([(delayed.0.clone(), (2, 200))]);
+        assert_eq!(
+            next_pushed_account(&push, &backoff, 100),
+            Some(ready.clone())
+        );
+        assert_eq!(
+            *push.pushed.lock().unwrap(),
+            VecDeque::from([delayed.clone(), ready.clone()])
+        );
+        push.finish_pushed(&ready);
+        assert_eq!(next_pushed_account(&push, &backoff, 199), None);
+        assert_eq!(next_pushed_account(&push, &backoff, 200), Some(delayed));
+    }
+
+    #[test]
+    fn another_accounts_push_or_refresh_interrupts_header_backfill() {
+        for refresh in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mail.db");
+            Core::open(&path).unwrap();
+            seed_account_with_due_folder(&path, "aaa-backfill", "aaa:inbox", "SLOW");
+            seed_account_with_due_folder(&path, "zzz-ready", "zzz:inbox", "READY");
+            mark_folder_already_synced(&path, "zzz-ready", "zzz:inbox");
+            let push = PushState::default();
+            push.live
+                .lock()
+                .unwrap()
+                .extend(["aaa-backfill".into(), "zzz-ready".into()]);
+            let started = Arc::new(AtomicU32::new(0));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let handle = start_with_push(
+                &path,
+                PriorityBackfillFactory {
+                    sync_started: Arc::clone(&started),
+                    calls: Arc::clone(&calls),
+                },
+                |_| {},
+                SystemClock,
+                FixedPower(false),
+                push.clone(),
+            );
+            wait_until(
+                || started.load(Ordering::SeqCst) > 0,
+                Duration::from_secs(2),
+            );
+            let ready = AccountId("zzz-ready".into());
+            if refresh {
+                handle.refresh(vec![ready]);
+            } else {
+                push.pushed.lock().unwrap().push_back(ready);
+                handle.wake();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline
+                && !calls.lock().unwrap().iter().any(|name| name == "READY")
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            handle.shutdown();
+            assert!(calls.lock().unwrap().iter().any(|name| name == "READY"),
+                "refresh={refresh}: ready account must not wait for the full thirty-second backfill");
+        }
+    }
+
     /// Two accounts, both with a resolvable Inbox that is not due: each
     /// must still get an `idle_once` turn. Before this remainder the
     /// `account_count > 1` branch dropped the session and never called
@@ -6723,6 +7133,7 @@ mod tests {
                 ..Viewport::default()
             },
             power: PowerState::default(),
+            priority: SyncPriority::default(),
         };
         let step = sync_one_due_folder(
             &core,
@@ -6789,6 +7200,7 @@ mod tests {
                         ..Viewport::default()
                     },
                     power: power(on_battery, app_backgrounded),
+                    priority: SyncPriority::default(),
                 },
                 &rx,
                 &|_e| {},

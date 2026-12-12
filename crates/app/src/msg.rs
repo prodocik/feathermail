@@ -210,6 +210,8 @@ pub enum Msg {
     /// metadata and user-visible draft fields only; the source body was
     /// already prepared before this background SQLite query started.
     ResponseDraftReady {
+        session: u64,
+        request_gen: u64,
         kind: ResponseKind,
         /// The mailbox the letter being answered lives in -- the owner of
         /// the draft Core just created. Every compose door has to act on
@@ -220,12 +222,17 @@ pub enum Msg {
     },
     DiscardDraft,
     PickAttachment,
-    AttachmentPicked(PathBuf),
+    AttachmentPicked {
+        session: u64,
+        path: PathBuf,
+    },
     /// `session`: see [`Msg::DraftSaved`]. This arm rebinds
     /// `compose_draft_id`, so a late answer must not reach a newer window.
     AttachmentAdded {
         session: u64,
-        result: Result<(DraftId, Vec<DraftAttachment>), String>,
+        draft_id: Option<DraftId>,
+        content_save_failed: bool,
+        result: Result<Vec<DraftAttachment>, String>,
     },
     /// T-046: include or remove one already cached incoming attachment from
     /// the current Forward draft through Core's draft-attachment command.
@@ -259,7 +266,8 @@ pub enum Msg {
     /// must not close a window the reader has only just opened.
     SendQueued {
         session: u64,
-        result: Result<(DraftId, OperationId), String>,
+        draft_id: Option<DraftId>,
+        result: Result<OperationId, String>,
     },
     SearchChanged(String),
     SearchDebounced {

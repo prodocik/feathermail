@@ -2,11 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v linuxdeploy >/dev/null || { echo "linuxdeploy is required" >&2; exit 2; }
-cargo build --release -p feathermail
+target_dir="${CARGO_TARGET_DIR:-target}"
+cargo build --locked --release -p feathermail
 appdir="target/AppDir"
 rm -rf -- "$appdir"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications"
-install -m755 target/release/feathermail "$appdir/usr/bin/"
+install -m755 "$target_dir/release/feathermail" "$appdir/usr/bin/"
 install -m644 packaging/app.feathermail.FeatherMail.desktop "$appdir/usr/share/applications/"
 mkdir -p "$appdir/usr/share/metainfo"
 install -m644 packaging/app.feathermail.FeatherMail.metainfo.xml "$appdir/usr/share/metainfo/"

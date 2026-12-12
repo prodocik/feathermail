@@ -18,7 +18,9 @@ version="$(awk '/^\[workspace\.package\]/ { in_block = 1; next }
                 }' Cargo.toml)"
 [ -n "$version" ] || { echo "could not read version from Cargo.toml" >&2; exit 2; }
 
-cargo build --release -p feathermail
+# Keep the desktop's installed binary untouched when checking a staged build.
+target_dir="${CARGO_TARGET_DIR:-target}"
+cargo build --locked --release -p feathermail
 
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
@@ -27,7 +29,7 @@ trap 'rm -rf -- "$stage"' EXIT
 chmod 0755 "$stage"
 mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications" \
          "$stage/usr/share/metainfo"
-install -m755 target/release/feathermail "$stage/usr/bin/feathermail"
+install -m755 "$target_dir/release/feathermail" "$stage/usr/bin/feathermail"
 install -m644 packaging/app.feathermail.FeatherMail.desktop "$stage/usr/share/applications/"
 install -m644 packaging/app.feathermail.FeatherMail.metainfo.xml "$stage/usr/share/metainfo/"
 

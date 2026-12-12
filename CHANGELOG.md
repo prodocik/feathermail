@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.3 — 2026-12-12
+
+Smaller menus, a more responsive composer, and timely mail updates while large folders are syncing.
+
+### Interface
+
+- Account, search-history and recipient suggestions stay compact on wide windows. Long entries are truncated and long lists scroll instead of stretching across monitors.
+- Draft and attachment writes run outside the GTK thread. The composer identifies invalid To, Cc or Bcc fields, keeps the draft editable on an error, and ignores repeated Send while the message is being queued.
+- Background updates patch existing message cards when their order hasn't changed, avoiding full list rebuilds for small updates.
+
+### Mail synchronization
+
+- Queued actions, explicit refreshes and new-mail notifications on other accounts can interrupt routine header backfill between batches. An account waiting to reconnect no longer blocks notifications for other accounts.
+- A new-mail notification arriving during a sync pass is not lost when that pass finishes.
+
 ## 0.4.2 — 2026-09-22
 
 New mail arrives within seconds, the app no longer crashes or slows down after running for a long time, and message cards show readable text.

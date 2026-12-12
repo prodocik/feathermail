@@ -1471,10 +1471,13 @@ pub struct App {
     /// reader has already replaced is dropped instead of rebinding the new
     /// one -- the same generation guard `body_gen`/`search_gen` carry.
     compose_session: u64,
+    compose_response_gen: u64,
     compose_save_gen: u64,
     compose_dirty: bool,
     compose_save_inflight: bool,
     compose_send_pending: bool,
+    compose_queueing: bool,
+    compose_attachment_pending: Option<PathBuf>,
     /// Whether a close is waiting on the save that was already in flight
     /// when it happened. Closing compose is the point where an unsaved
     /// draft must reach disk, so the retry cannot be gated on the window
@@ -1488,7 +1491,7 @@ pub struct App {
     /// It carries the session, the mailbox and the row rather than reading
     /// them back when the answer lands: the reader may have opened the
     /// next letter by then, and the draft they threw away still has to go.
-    compose_discard_pending: Option<PendingDiscard>,
+    compose_discard_pending: Vec<PendingDiscard>,
     /// T-054: whether the shell itself is writing the compose fields, and
     /// so the `changed` signals they are about to fire are not the user
     /// typing. Shared with those signal handlers on purpose: a plain
@@ -1795,6 +1798,8 @@ pub struct App {
     settings_nav: gtk::Box,
     settings_pane: gtk::Box,
     compose: gtk::Window,
+    compose_send_button: gtk::Button,
+    compose_status: gtk::Label,
     compose_from: gtk::Entry,
     compose_to: gtk::Entry,
     compose_cc: gtk::Entry,
@@ -2223,7 +2228,7 @@ impl App {
             });
             col.append(&item);
         }
-        popover.set_child(Some(&col));
+        popover.set_child(Some(&crate::popup::scroller(&col)));
         popover.popup();
     }
 
@@ -3598,11 +3603,10 @@ impl App {
     ///
     /// `ListRow` is `PartialEq` all the way down, so "did anything change?"
     /// is a real question with a cheap answer, asked before touching a
-    /// single widget. Nothing changed -> nothing happens. Something did ->
-    /// the model is replaced wholesale and the scroll offset is put back on
-    /// the next main-loop turn, once GTK has laid the new rows out and the
-    /// adjustment knows its `upper` again (setting it now would clamp
-    /// against the empty list's zero).
+    /// single widget. Changed flags and snippets keep the existing row
+    /// objects and repaint only those cards. An insertion, removal, reorder
+    /// or date-header change replaces the model and restores its scroll
+    /// offset after GTK has laid out the new rows.
     fn apply_refresh_page(
         &mut self,
         page: ThreadPage,
@@ -3610,13 +3614,42 @@ impl App {
         sender: &ComponentSender<Self>,
     ) {
         let now = wall_clock_now();
-        let (rows, _) = stamp_headers(page.threads.iter(), now, None);
-        if rows == self.rendered_rows() {
+        let (rows, last) = stamp_headers(page.threads.iter(), now, None);
+        let rendered = self.rendered_rows();
+        if rows == rendered {
             self.list_next = page.next;
             self.list_prev = page.prev;
             self.fix_selection_after_load(sender);
             return;
         }
+        if same_row_identity_order(&rendered, &rows) {
+            bodylog!("list PATCH");
+            let warming = self.prefetch_active();
+            for (index, row) in rows.into_iter().enumerate() {
+                if row == rendered[index] {
+                    continue;
+                }
+                let ListRow::Thread(thread) = &row else {
+                    continue;
+                };
+                let pending = warming && !self.settled_previews.contains(thread.id.as_str());
+                let chip = row_chip_label(&self.folder, thread.folder.as_str(), &self.chip_folders);
+                if let Some(item) = self.list.get(index as u32) {
+                    rows::repaint_live_row(thread, chip.as_deref(), pending, now);
+                    let mut item = item.borrow_mut();
+                    item.row = row;
+                    item.preview_pending = pending;
+                    item.now = now;
+                    item.chip = chip;
+                }
+            }
+            self.list_next = page.next;
+            self.list_prev = page.prev;
+            self.header_carry = last;
+            self.fix_selection_after_load(sender);
+            return;
+        }
+        bodylog!("list REPLACE");
         self.list.clear();
         self.header_carry = None;
         // T-067: whatever the first paint held back belonged to the list
@@ -4473,8 +4506,15 @@ impl App {
         chip_folders: Vec<FolderSummary>,
         sender: &ComponentSender<Self>,
     ) {
+        let unchanged = self.folders_cache == folders;
         self.folders_cache = folders;
         self.chip_folders = chip_folders;
+        let rendered =
+            self.system_nav.first_child().is_some() || self.custom_nav.first_child().is_some();
+        if unchanged && rendered && !self.nav_refill_deferred {
+            self.paint_nav_active();
+            return;
+        }
         // T-170: `refill` below removes every row, and a row's open `⋮`
         // menu is a child of the row -- so a recount landing mid-menu
         // closed the menu under the owner's hand, with no `closed` signal
@@ -4529,12 +4569,23 @@ impl App {
     /// first account when there was none, or when the previously-current
     /// one just disappeared (e.g. `RemoveAccountConfirm`).
     fn refill_accounts(&mut self, sender: &ComponentSender<Self>) {
-        self.accounts_cache = self
+        let accounts = self
             .core
             .lock()
             .unwrap()
             .list_accounts()
             .unwrap_or_default();
+        if accounts == self.accounts_cache
+            && self.account_menu.first_child().is_some()
+            && self
+                .current_account
+                .as_ref()
+                .is_some_and(|id| accounts.iter().any(|account| &account.id == id))
+        {
+            self.paint_account_active();
+            return;
+        }
+        self.accounts_cache = accounts;
         let still_valid = self
             .current_account
             .as_ref()
@@ -4585,10 +4636,10 @@ impl App {
                 btn.add_css_class("active");
             }
             let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let name = gtk::Label::new(Some(&acc.name));
+            let name = crate::popup::label(&acc.name);
             name.add_css_class("account-name");
             name.set_xalign(0.0);
-            let email = gtk::Label::new(Some(&acc.email));
+            let email = crate::popup::label(&acc.email);
             email.add_css_class("account-email");
             email.set_xalign(0.0);
             col.append(&name);
@@ -4675,11 +4726,12 @@ impl App {
         // T-101, and the same reasoning as the recipient completions: a
         // popover is centred on what it points at, so give it the width of
         // the search box and "centred" becomes "aligned with the field".
-        // With the hit labels capped this is the whole width story -- the
-        // box can no longer be widened past the window by one long subject.
+        // A field spanning two monitors still gets a compact popup at its
+        // left edge. Labels and the scroller bound the content's own width.
         if let Some(field) = self.search_popover.parent() {
-            let width = field.width().max(MIN_SUGGESTION_WIDTH);
+            let width = crate::popup::suggestion_width(&field);
             self.search_popover.set_size_request(width, -1);
+            crate::popup::align_left(&self.search_popover, &field, width);
         }
         represent_popover(&self.search_popover, Some(self.search_remap.clone()));
     }
@@ -4697,9 +4749,10 @@ impl App {
             } else {
                 self.search_hits.append(&hint_label("Recent searches"));
                 for h in &self.search_history {
-                    let btn = gtk::Button::with_label(h);
+                    let btn = gtk::Button::new();
+                    btn.set_child(Some(&crate::popup::label(h)));
                     btn.add_css_class("search-history-hit");
-                    btn.set_halign(gtk::Align::Start);
+                    btn.set_halign(gtk::Align::Fill);
                     let tx = sender.input_sender().clone();
                     let picked = h.clone();
                     btn.connect_clicked(move |_| tx.emit(Msg::SearchHistoryPick(picked.clone())));
@@ -6789,12 +6842,7 @@ impl App {
     /// `compose_account` the From field showed the placeholder's empty
     /// address on every mailto launch.
     fn open_mailto_compose(&mut self, mailto: MailtoDraft, sender: &ComponentSender<Self>) {
-        if self.compose.is_visible() {
-            // A letter is already being written. A second mailto from the
-            // desktop must not overwrite it; the one on screen is shown
-            // instead and the new address is left to the user.
-            self.compose.present();
-            self.show_toast("Finish or discard the open letter first", sender);
+        if self.present_existing_compose(sender) {
             return;
         }
         self.compose_kind = ComposeKind::New;
@@ -6814,6 +6862,23 @@ impl App {
         self.compose_body.buffer().set_text(&mailto.body);
         self.ignore_compose_changes.set(false);
         self.compose_dirty = true;
+    }
+
+    /// A hidden editor still owns its fields until a closing save settles.
+    /// A new entry action may present it, but must not replace its session.
+    fn present_existing_compose(&mut self, sender: &ComponentSender<Self>) -> bool {
+        if !compose_editor_is_reserved(self.compose.is_visible(), self.compose_close_pending) {
+            return false;
+        }
+        self.compose.present();
+        if self.compose_close_pending {
+            if self.compose_save_inflight {
+                self.set_compose_status("Saving draft before closing…");
+            }
+        } else {
+            self.show_toast("Finish or discard the open letter first", sender);
+        }
+        true
     }
 
     /// Populate the native compose window entirely from local state. New
@@ -6870,6 +6935,10 @@ impl App {
         // above, so the new session already owns its own row) is what makes
         // those answers land as no-ops instead of rebinding this window.
         self.compose_send_pending = false;
+        self.compose_queueing = false;
+        self.compose_attachment_pending = None;
+        self.set_compose_busy(false);
+        self.set_compose_status("");
         self.compose_close_pending = false;
         self.compose_session = self.compose_session.wrapping_add(1);
         self.ignore_compose_changes.set(false);
@@ -6888,11 +6957,10 @@ impl App {
         });
     }
 
-    fn compose_is_sendable(&self) -> bool {
-        compose_send_ready(&self.compose_from.text(), &self.compose_to.text())
-    }
-
-    fn begin_response_draft(&self, kind: ResponseKind, sender: &ComponentSender<Self>) {
+    fn begin_response_draft(&mut self, kind: ResponseKind, sender: &ComponentSender<Self>) {
+        if self.present_existing_compose(sender) {
+            return;
+        }
         // T-108: reply from the mailbox the letter is in, not from whichever
         // account the menu last had selected.
         let Some(account_id) = self.account_for_thread(&self.selected) else {
@@ -6907,16 +6975,19 @@ impl App {
             return;
         };
         let quote = compose_quote(&self.body_state);
-        let core = Arc::clone(&self.core);
+        self.compose_response_gen = self.compose_response_gen.wrapping_add(1);
+        let request_gen = self.compose_response_gen;
+        let session = self.compose_session;
         let tx = sender.input_sender().clone();
         let owner = account_id.clone();
-        std::thread::spawn(move || {
-            let result = core
-                .lock()
-                .unwrap()
-                .create_response_draft(&account_id, &message_id, kind, quote)
-                .map_err(|err| err.message);
+        self.mail_writer.run(move |core| {
+            let result = with_retries(core, |core| {
+                core.create_response_draft(&account_id, &message_id, kind, quote.clone())
+            })
+            .map_err(|err| err.message);
             tx.emit(Msg::ResponseDraftReady {
+                session,
+                request_gen,
                 kind,
                 account_id: owner,
                 source_message_id: message_id,
@@ -7036,7 +7107,18 @@ impl App {
             } else {
                 format!("{} <{}>", address.name, address.email)
             };
-            let button = gtk::Button::with_label(&display);
+            let button = gtk::Button::new();
+            if address.name.is_empty() {
+                button.set_child(Some(&crate::popup::label(&address.email)));
+            } else {
+                let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                content.append(&crate::popup::label(&address.name));
+                let email = crate::popup::label(&address.email);
+                email.add_css_class("account-email");
+                content.append(&email);
+                button.set_child(Some(&content));
+            }
+            button.update_property(&[gtk::accessible::Property::Label(&display)]);
             button.add_css_class("menu-item");
             button.set_halign(gtk::Align::Fill);
             let value = display.clone();
@@ -7053,13 +7135,12 @@ impl App {
             // along it -- floating in the middle of the row, over nothing in
             // particular, which is what the owner reported. Matching the
             // entry's width makes "centred on the entry" and "aligned with
-            // the entry" the same placement, and it keeps the addresses from
-            // being cut short in a box narrower than the box they were typed
-            // in. `MIN_SUGGESTION_WIDTH` is the floor for a compose window
-            // dragged very narrow.
+            // the entry" the same placement. Very wide fields are capped;
+            // their pointing rectangle keeps the same left alignment.
             if let Some(field) = self.recipient_popover.parent() {
-                let width = field.width().max(MIN_SUGGESTION_WIDTH);
+                let width = crate::popup::suggestion_width(&field);
                 self.recipient_popover.set_size_request(width, -1);
+                crate::popup::align_left(&self.recipient_popover, &field, width);
             }
             self.recipient_popover.popup();
             // Same as `refill_search`: this list is refilled on every
@@ -7068,6 +7149,179 @@ impl App {
             // here -- this popover has no `closed` handler.
             represent_popover(&self.recipient_popover, None);
         }
+    }
+
+    fn set_compose_status(&self, message: &str) {
+        self.compose_status.set_label(message);
+        self.compose_status.set_visible(!message.is_empty());
+    }
+
+    fn set_compose_busy(&self, busy: bool) {
+        self.compose_send_button
+            .set_label(if busy { "Queueing…" } else { "Send" });
+        if let Some(content) = self.compose.child() {
+            content.set_sensitive(!busy);
+        }
+        if busy {
+            self.recipient_popover.popdown();
+        }
+    }
+
+    /// Save and attachment writes finish through the same door: either may
+    /// be the write a Send, Close or Discard is waiting for.
+    fn settle_compose_write(
+        &mut self,
+        session: u64,
+        saved_draft: Option<DraftId>,
+        sender: &ComponentSender<Self>,
+    ) -> bool {
+        let discarding = take_pending_discard(&mut self.compose_discard_pending, session);
+        if let Some(pending) = discarding {
+            if let Some(draft) = saved_draft.or(pending.draft) {
+                let account = pending.account;
+                let tx = sender.input_sender().clone();
+                self.mail_writer.run(move |core| {
+                    let error = with_retries(core, |core| core.delete_draft(&account, &draft))
+                        .err()
+                        .map(|err| err.message);
+                    tx.emit(Msg::DraftDiscarded { error });
+                });
+            }
+            if compose_reply_is_current(self.compose_session, session) {
+                self.compose_save_inflight = false;
+                self.compose_send_pending = false;
+                self.compose_close_pending = false;
+                self.compose_dirty = false;
+                self.compose_draft_id = None;
+            }
+            return false;
+        }
+        if !compose_reply_is_current(self.compose_session, session) {
+            return false;
+        }
+        self.compose_save_inflight = false;
+        if let Some(draft) = saved_draft {
+            self.compose_draft_id = Some(draft);
+        }
+        true
+    }
+
+    fn resume_compose_write(
+        &mut self,
+        succeeded: bool,
+        content_save_failed: bool,
+        sender: &ComponentSender<Self>,
+    ) {
+        if content_save_failed {
+            self.compose_dirty = true;
+            if self.compose_close_pending {
+                // A failed close must return the unsaved editor to the user.
+                // Keep its reservation until Save succeeds or Discard wins.
+                self.compose.present();
+            }
+        }
+        if let Some(path) = self.compose_attachment_pending.take() {
+            if succeeded && self.compose.is_visible() {
+                self.begin_compose_attachment(path, sender);
+                return;
+            }
+        }
+        if self.compose_send_pending {
+            self.compose_send_pending = false;
+            if succeeded {
+                self.begin_compose_send(sender);
+                return;
+            }
+            self.set_compose_busy(false);
+        }
+        if !content_save_failed
+            && draft_save_retry(
+                self.compose_dirty,
+                self.compose.is_visible(),
+                self.compose_close_pending,
+            )
+        {
+            self.save_current_draft(self.compose_save_gen, sender);
+        } else if !content_save_failed {
+            self.compose_close_pending = false;
+        }
+    }
+
+    fn begin_compose_send(&mut self, sender: &ComponentSender<Self>) {
+        if self.compose_queueing || !self.compose.is_visible() {
+            return;
+        }
+        if let Some(error) = compose_send_validation(
+            self.compose_account.is_some(),
+            &self.compose_from.text(),
+            &self.compose_to.text(),
+            &self.compose_cc.text(),
+            &self.compose_bcc.text(),
+        ) {
+            self.set_compose_busy(false);
+            self.set_compose_status(error.message());
+            match error {
+                ComposeSendValidation::MissingTo | ComposeSendValidation::InvalidTo => {
+                    self.compose_to.grab_focus();
+                }
+                ComposeSendValidation::InvalidCc => {
+                    self.compose_cc.grab_focus();
+                }
+                ComposeSendValidation::InvalidBcc => {
+                    self.compose_bcc.grab_focus();
+                }
+                ComposeSendValidation::MissingAccount => {}
+            }
+            return;
+        }
+        if self.compose_save_inflight {
+            self.compose_send_pending = true;
+            self.set_compose_busy(true);
+            self.set_compose_status("Waiting for the draft to finish saving…");
+            return;
+        }
+        let Some(account_id) = self.compose_account.clone() else {
+            return;
+        };
+        self.compose_queueing = true;
+        self.compose_save_inflight = true;
+        self.compose_dirty = false;
+        self.set_compose_busy(true);
+        self.set_compose_status("Saving message to the send queue…");
+        let session = self.compose_session;
+        let draft_id = self.compose_draft_id.clone();
+        let content = self.compose_content();
+        let tx = sender.input_sender().clone();
+        self.mail_writer.run(move |core| {
+            let (draft_id, result) = save_and_queue_compose(core, &account_id, draft_id, content);
+            tx.emit(Msg::SendQueued {
+                session,
+                draft_id,
+                result,
+            });
+        });
+    }
+
+    fn begin_compose_attachment(&mut self, path: PathBuf, sender: &ComponentSender<Self>) {
+        let Some(account_id) = self.compose_account.clone() else {
+            return;
+        };
+        self.compose_save_inflight = true;
+        self.compose_dirty = false;
+        let session = self.compose_session;
+        let draft_id = self.compose_draft_id.clone();
+        let content = self.compose_content();
+        let tx = sender.input_sender().clone();
+        self.mail_writer.run(move |core| {
+            let (draft_id, content_save_failed, result) =
+                save_and_attach_compose(core, &account_id, draft_id, content, &path);
+            tx.emit(Msg::AttachmentAdded {
+                session,
+                draft_id,
+                content_save_failed,
+                result,
+            });
+        });
     }
 
     /// A hidden window normally has nothing worth writing, but the close
@@ -7085,17 +7339,15 @@ impl App {
         };
         self.compose_save_inflight = true;
         self.compose_dirty = false;
-        let core = Arc::clone(&self.core);
         let session = self.compose_session;
         let draft_id = self.compose_draft_id.clone();
         let content = self.compose_content();
         let tx = sender.input_sender().clone();
-        std::thread::spawn(move || {
-            let result = core
-                .lock()
-                .unwrap()
-                .save_draft(&account_id, draft_id.as_ref(), content)
-                .map_err(|err| err.message);
+        self.mail_writer.run(move |core| {
+            let result = with_retries(core, |core| {
+                core.save_draft(&account_id, draft_id.as_ref(), content.clone())
+            })
+            .map_err(|err| err.message);
             tx.emit(Msg::DraftSaved {
                 session,
                 gen,
@@ -7666,13 +7918,6 @@ fn spawn_body_lookup(
 /// of how large the account's mail is.
 const SEARCH_PAGE: usize = 20;
 
-/// T-099: how narrow the recipient completions may get.
-///
-/// The list normally takes the width of the field it completes, so that it
-/// starts where the field starts instead of floating in the middle of it.
-/// This is only the floor, for a compose window dragged very narrow.
-const MIN_SUGGESTION_WIDTH: i32 = 320;
-
 /// T-101: how many characters wide a search hit's own text may grow the
 /// suggestion popover.
 ///
@@ -7692,7 +7937,7 @@ const SEARCH_HIT_SUBJECT_CHARS: i32 = 52;
 /// screenful the bottom of the popover, `Load more` included, was simply
 /// off the window. The rows above this height stay reachable by
 /// scrolling instead.
-const MAX_SUGGESTION_HEIGHT: i32 = 420;
+const MAX_SUGGESTION_HEIGHT: i32 = crate::popup::MAX_CONTENT_HEIGHT;
 
 /// T-049 (а/б), D11: `Core::search` runs a `messages_fts` query --
 /// possibly an unbounded predicate-only scan when the plan has no
@@ -8326,6 +8571,20 @@ fn refresh_keeps_place(list_ready: bool, loaded: usize) -> bool {
     list_ready && loaded > 0
 }
 
+fn same_row_identity_order(before: &[ListRow], after: &[ListRow]) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|(before, after)| match (before, after) {
+                (ListRow::Header(before), ListRow::Header(after)) => before == after,
+                (ListRow::Thread(before), ListRow::Thread(after)) => {
+                    before.id == after.id && before.account_id == after.account_id
+                }
+                _ => false,
+            })
+}
+
 fn sync_event_reloads_list(event: &SyncEvent) -> bool {
     matches!(
         event,
@@ -8956,6 +9215,27 @@ fn reader_place_stamp(
 /// window that is closing is still worth writing -- `Msg::CloseCompose`
 /// hides it before the retry can run, so visibility alone would drop the
 /// edits made while the previous save was out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposeCloseEffect {
+    Hide,
+    SaveAndHide,
+    WaitAndHide,
+}
+
+fn compose_close_effect(dirty: bool, save_inflight: bool) -> ComposeCloseEffect {
+    if save_inflight {
+        ComposeCloseEffect::WaitAndHide
+    } else if dirty {
+        ComposeCloseEffect::SaveAndHide
+    } else {
+        ComposeCloseEffect::Hide
+    }
+}
+
+fn compose_editor_is_reserved(visible: bool, close_pending: bool) -> bool {
+    visible || close_pending
+}
+
 fn draft_save_retry(dirty: bool, visible: bool, close_pending: bool) -> bool {
     dirty && (visible || close_pending)
 }
@@ -8967,6 +9247,13 @@ struct PendingDiscard {
     session: u64,
     account: AccountId,
     draft: Option<DraftId>,
+}
+
+fn take_pending_discard(pending: &mut Vec<PendingDiscard>, session: u64) -> Option<PendingDiscard> {
+    let index = pending
+        .iter()
+        .position(|discard| discard.session == session)?;
+    Some(pending.remove(index))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10026,6 +10313,109 @@ fn row_chip_label(
         .map(|f| display_folder_label(&f.folder.label))
 }
 
+/// An attachment may fail after the text is safely saved. Report that
+/// separately from a failed content save, so newer edits still earn a save.
+fn save_and_attach_compose(
+    core: &mut Core,
+    account_id: &AccountId,
+    draft_id: Option<DraftId>,
+    content: DraftContent,
+    path: &Path,
+) -> (Option<DraftId>, bool, Result<Vec<DraftAttachment>, String>) {
+    let draft = match with_retries(core, |core| {
+        core.save_draft(account_id, draft_id.as_ref(), content.clone())
+    }) {
+        Ok(draft) => draft,
+        Err(err) => return (draft_id, true, Err(err.message)),
+    };
+    let result = with_retries(core, |core| {
+        core.attach_to_draft(account_id, &draft.id, path)
+    })
+    .and_then(|_| core.list_draft_attachments(account_id, &draft.id))
+    .map_err(|err| err.message);
+    (Some(draft.id), false, result)
+}
+
+fn response_draft_is_current(
+    current_session: u64,
+    session: u64,
+    current_request: u64,
+    request: u64,
+    compose_visible: bool,
+) -> bool {
+    compose_reply_is_current(current_session, session)
+        && current_request == request
+        && !compose_visible
+}
+
+/// Keep the saved row even when queue validation fails. A corrected retry
+/// must update that draft, rather than leave an unreachable duplicate behind.
+fn save_and_queue_compose(
+    core: &mut Core,
+    account_id: &AccountId,
+    mut draft_id: Option<DraftId>,
+    content: DraftContent,
+) -> (Option<DraftId>, Result<OperationId, String>) {
+    let result = (|| {
+        let draft = with_retries(core, |core| {
+            core.save_draft(account_id, draft_id.as_ref(), content.clone())
+        })
+        .map_err(|err| err.message)?;
+        draft_id = Some(draft.id.clone());
+        with_retries(core, |core| core.queue_draft_send(account_id, &draft.id))
+            .map_err(|err| err.message)
+    })();
+    (draft_id, result)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposeSendValidation {
+    MissingAccount,
+    MissingTo,
+    InvalidTo,
+    InvalidCc,
+    InvalidBcc,
+}
+
+impl ComposeSendValidation {
+    fn message(self) -> &'static str {
+        match self {
+            Self::MissingAccount => "Add or select a mailbox before sending this message.",
+            Self::MissingTo => "Add at least one recipient in To.",
+            Self::InvalidTo => "Check the addresses in To.",
+            Self::InvalidCc => "Check the addresses in Cc.",
+            Self::InvalidBcc => "Check the addresses in Bcc.",
+        }
+    }
+}
+
+fn compose_send_validation(
+    has_account: bool,
+    from: &str,
+    to: &str,
+    cc: &str,
+    bcc: &str,
+) -> Option<ComposeSendValidation> {
+    if !has_account || from.trim().is_empty() {
+        return Some(ComposeSendValidation::MissingAccount);
+    }
+    if to.trim().is_empty() {
+        return Some(ComposeSendValidation::MissingTo);
+    }
+    if !recipient_field_is_sendable(to) {
+        return Some(ComposeSendValidation::InvalidTo);
+    }
+    for (field, error) in [
+        (cc, ComposeSendValidation::InvalidCc),
+        (bcc, ComposeSendValidation::InvalidBcc),
+    ] {
+        if !field.trim().is_empty() && !recipient_field_is_sendable(field) {
+            return Some(error);
+        }
+    }
+    None
+}
+
 fn compose_send_ready(from: &str, to: &str) -> bool {
     !from.trim().is_empty() && recipient_field_is_sendable(to)
 }
@@ -10464,6 +10854,7 @@ fn hint_label(text: &str) -> gtk::Label {
     label.add_css_class("search-hint");
     label.set_xalign(0.0);
     label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     label.set_max_width_chars(48);
     label
 }
@@ -11402,6 +11793,8 @@ fn password_field(password: &gtk::PasswordEntry) -> gtk::Box {
     intro.add_css_class("password-help-copy");
     intro.set_xalign(0.0);
     intro.set_wrap(true);
+    intro.set_max_width_chars(48);
+    intro.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     body.append(&title);
     body.append(&intro);
 
@@ -11433,6 +11826,8 @@ fn password_field(password: &gtk::PasswordEntry) -> gtk::Box {
         detail.add_css_class("password-help-copy");
         detail.set_xalign(0.0);
         detail.set_wrap(true);
+        detail.set_max_width_chars(48);
+        detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         let link = gtk::LinkButton::with_label(uri, action);
         link.add_css_class("password-help-link");
         link.set_halign(gtk::Align::Start);
@@ -11641,6 +12036,7 @@ fn request_notifications_portal() {
 struct ComposeWindow {
     window: gtk::Window,
     send: gtk::Button,
+    status: gtk::Label,
     save: gtk::Button,
     attach: gtk::Button,
     close: gtk::Button,
@@ -12265,8 +12661,7 @@ fn build_compose() -> ComposeWindow {
     // the child alone left the popover narrower than the `To` entry, and a
     // popover is centred on what it points at, so it hung in the middle of
     // the field instead of starting where the field starts.
-    recipient_suggestions.set_size_request(MIN_SUGGESTION_WIDTH, -1);
-    recipient_popover.set_child(Some(&recipient_suggestions));
+    recipient_popover.set_child(Some(&crate::popup::scroller(&recipient_suggestions)));
     // T-054: with no grab of its own the list would otherwise stay up over
     // the rest of compose after the user has moved on. The popover is
     // `to`'s own child, so picking a suggestion -- which moves the focus
@@ -12347,6 +12742,17 @@ fn build_compose() -> ComposeWindow {
     forward_attachments.set_visible(false);
     col.append(&forward_attachments);
 
+    let status = gtk::Label::new(None);
+    status.add_css_class("compose-status");
+    status.add_css_class("compose-forward-heading");
+    status.set_wrap(true);
+    status.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    status.set_xalign(0.0);
+    status.set_margin_start(24);
+    status.set_margin_end(24);
+    status.set_visible(false);
+    col.append(&status);
+
     let foot = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     foot.add_css_class("dialog-foot");
     let send = gtk::Button::with_label("Send");
@@ -12391,6 +12797,7 @@ fn build_compose() -> ComposeWindow {
     ComposeWindow {
         window: win,
         send,
+        status,
         save,
         attach,
         close,
@@ -13064,10 +13471,17 @@ impl SimpleComponent for App {
                                         set_always_show_arrow: false,
                                         #[wrap(Some)]
                                         set_popover = &gtk::Popover {
-                                            #[local_ref]
-                                            account_menu -> gtk::Box {
-                                                set_orientation: gtk::Orientation::Vertical,
-                                                set_spacing: 4,
+                                            gtk::ScrolledWindow {
+                                                set_hscrollbar_policy: gtk::PolicyType::Never,
+                                                set_propagate_natural_width: true,
+                                                set_max_content_width: crate::popup::MAX_CONTENT_WIDTH,
+                                                set_propagate_natural_height: true,
+                                                set_max_content_height: crate::popup::MAX_CONTENT_HEIGHT,
+                                                #[local_ref]
+                                                account_menu -> gtk::Box {
+                                                    set_orientation: gtk::Orientation::Vertical,
+                                                    set_spacing: 4,
+                                                },
                                             },
                                         },
                                         #[wrap(Some)]
@@ -14224,6 +14638,8 @@ impl SimpleComponent for App {
         // hits tall -- the cap is a ceiling, not a fixed height.
         let search_scroller = gtk::ScrolledWindow::new();
         search_scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        search_scroller.set_propagate_natural_width(true);
+        search_scroller.set_max_content_width(crate::popup::MAX_CONTENT_WIDTH);
         search_scroller.set_propagate_natural_height(true);
         search_scroller.set_max_content_height(MAX_SUGGESTION_HEIGHT);
         search_scroller.set_child(Some(&search_hits));
@@ -14345,8 +14761,18 @@ impl SimpleComponent for App {
         });
         let esc_tx = sender.input_sender().clone();
         let esc = gtk::EventControllerKey::new();
+        let recipient_escape = compose.recipient_popover.downgrade();
+        let recipient_field = compose.to.downgrade();
+        esc.set_propagation_phase(gtk::PropagationPhase::Capture);
         esc.connect_key_pressed(move |_, key, _, modifiers| {
             if key == gtk::gdk::Key::Escape {
+                if let Some(popover) = recipient_escape.upgrade().filter(|pop| pop.is_visible()) {
+                    popover.popdown();
+                    if let Some(field) = recipient_field.upgrade() {
+                        field.grab_focus_without_selecting();
+                    }
+                    return glib::Propagation::Stop;
+                }
                 esc_tx.emit(Msg::Escape);
                 glib::Propagation::Stop
             } else if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
@@ -14359,6 +14785,11 @@ impl SimpleComponent for App {
             }
         });
         compose.window.add_controller(esc);
+        let window_close_tx = sender.input_sender().clone();
+        compose.window.connect_close_request(move |_| {
+            window_close_tx.emit(Msg::CloseCompose);
+            glib::Propagation::Stop
+        });
 
         // T-122: created before the block below because both the
         // notification sender (`App::posted_notifications`) and the two
@@ -14582,12 +15013,15 @@ impl SimpleComponent for App {
             compose_draft_id: None,
             compose_account: None,
             compose_session: 0,
+            compose_response_gen: 0,
             compose_save_gen: 0,
             compose_dirty: false,
             compose_save_inflight: false,
             compose_send_pending: false,
+            compose_queueing: false,
+            compose_attachment_pending: None,
             compose_close_pending: false,
-            compose_discard_pending: None,
+            compose_discard_pending: Vec::new(),
             ignore_compose_changes,
             compose_attachments: Vec::new(),
             forward_attachment_candidates: Vec::new(),
@@ -14707,6 +15141,8 @@ impl SimpleComponent for App {
             settings_nav: settings.nav,
             settings_pane: settings.pane,
             compose: compose.window,
+            compose_send_button: compose.send,
+            compose_status: compose.status,
             compose_from: compose.from,
             compose_to: compose.to,
             compose_cc: compose.cc,
@@ -15634,6 +16070,9 @@ impl SimpleComponent for App {
                 self.open_mailto_compose(draft, &sender);
             }
             Msg::Compose if inbox => {
+                if self.present_existing_compose(&sender) {
+                    return;
+                }
                 self.compose_kind = ComposeKind::New;
                 self.compose_thread_id = None;
                 self.compose_message_id = None;
@@ -15654,36 +16093,49 @@ impl SimpleComponent for App {
                 self.begin_response_draft(ResponseKind::Forward, &sender);
             }
             Msg::ResponseDraftReady {
+                session,
+                request_gen,
                 kind,
                 account_id,
                 source_message_id,
                 result,
-            } => match result {
-                Ok(draft) => {
-                    self.compose_kind = match kind {
-                        ResponseKind::Reply => ComposeKind::Reply,
-                        ResponseKind::ReplyAll => ComposeKind::ReplyAll,
-                        ResponseKind::Forward => ComposeKind::Forward,
-                    };
-                    self.compose_thread_id = draft.thread_id.clone();
-                    self.compose_message_id = draft.in_reply_to.clone();
-                    // Core created this draft under the mailbox the letter
-                    // is in, and refuses every later write from any other
-                    // one. In the merged view that is not the mailbox the
-                    // account menu shows.
-                    self.compose_account = Some(account_id);
-                    self.present_compose(self.compose_kind, Some(draft), &sender);
-                    self.forward_attachment_candidates = if kind == ResponseKind::Forward
-                        && self.expanded_message_id.as_ref() == Some(&source_message_id)
-                    {
-                        self.incoming_attachments.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    self.refill_forward_attachment_choices(&sender);
+            } => {
+                if !response_draft_is_current(
+                    self.compose_session,
+                    session,
+                    self.compose_response_gen,
+                    request_gen,
+                    self.compose.is_visible(),
+                ) {
+                    return;
                 }
-                Err(message) => self.show_toast(&message, &sender),
-            },
+                match result {
+                    Ok(draft) => {
+                        self.compose_kind = match kind {
+                            ResponseKind::Reply => ComposeKind::Reply,
+                            ResponseKind::ReplyAll => ComposeKind::ReplyAll,
+                            ResponseKind::Forward => ComposeKind::Forward,
+                        };
+                        self.compose_thread_id = draft.thread_id.clone();
+                        self.compose_message_id = draft.in_reply_to.clone();
+                        // Core created this draft under the mailbox the letter
+                        // is in, and refuses every later write from any other
+                        // one. In the merged view that is not the mailbox the
+                        // account menu shows.
+                        self.compose_account = Some(account_id);
+                        self.present_compose(self.compose_kind, Some(draft), &sender);
+                        self.forward_attachment_candidates = if kind == ResponseKind::Forward
+                            && self.expanded_message_id.as_ref() == Some(&source_message_id)
+                        {
+                            self.incoming_attachments.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        self.refill_forward_attachment_choices(&sender);
+                    }
+                    Err(message) => self.show_toast(&message, &sender),
+                }
+            }
             Msg::ExpandThreadMessage(id) => {
                 if let Some(effect) = expand_thread_message_effect(
                     self.expanded_message_id.as_ref(),
@@ -15705,13 +16157,14 @@ impl SimpleComponent for App {
                 if self.ignore_compose_changes.get() || !self.compose.is_visible() {
                     return;
                 }
+                self.set_compose_status("");
                 let query = recipient_fragment(&self.compose_to.text());
                 if query != self.recipient_query {
                     self.recipient_query = query.clone();
                     if query.len() < 2 {
                         self.recipient_suggestions.clear();
                         self.refill_recipient_suggestions(&sender);
-                    } else if let Some(account_id) = self.current_account.clone() {
+                    } else if let Some(account_id) = self.compose_account.clone() {
                         let reader = Arc::clone(&self.reader);
                         let tx = sender.input_sender().clone();
                         std::thread::spawn(move || {
@@ -15782,102 +16235,53 @@ impl SimpleComponent for App {
                 gen,
                 result,
             } => {
-                // Discard beats everything else this answer could mean:
-                // the write it reports is exactly the one that would put
-                // the thrown-away draft back. Handled before the session
-                // guard, because the reader may already be writing the
-                // next letter -- only the flags below are session-scoped.
-                let discarding = self
-                    .compose_discard_pending
-                    .as_ref()
-                    .filter(|pending| pending.session == session)
-                    .cloned();
-                if let Some(pending) = discarding {
-                    self.compose_discard_pending = None;
-                    let doomed = match &result {
-                        Ok(draft) => Some(draft.id.clone()),
-                        Err(_) => pending.draft,
-                    };
-                    if let Some(draft) = doomed {
-                        // T-143's follow-up: the delete is a SQLite write
-                        // like any other, and this arm runs on the GTK
-                        // thread. `Msg::DraftDiscarded` carries a refusal
-                        // back; the window is already gone either way.
-                        let account = pending.account;
-                        let tx = sender.input_sender().clone();
-                        self.mail_writer.run(move |core| {
-                            let error =
-                                with_retries(core, |core| core.delete_draft(&account, &draft))
-                                    .err()
-                                    .map(|err| err.message);
-                            tx.emit(Msg::DraftDiscarded { error });
-                        });
-                    }
-                    if compose_reply_is_current(self.compose_session, session) {
-                        self.compose_save_inflight = false;
-                        self.compose_close_pending = false;
-                        self.compose_dirty = false;
-                        self.compose_draft_id = None;
-                    }
+                let saved_draft = result.as_ref().ok().map(|draft| draft.id.clone());
+                if !self.settle_compose_write(session, saved_draft, &sender) {
                     return;
                 }
-                if !compose_reply_is_current(self.compose_session, session) {
-                    // A window that no longer exists asked for this write.
-                    // Its flags belong to the session on screen now, so
-                    // nothing here may touch them.
-                    return;
-                }
-                self.compose_save_inflight = false;
+                let succeeded = result.is_ok();
                 match result {
-                    Ok(draft) => {
-                        self.compose_draft_id = Some(draft.id);
-                        if self.compose_send_pending {
-                            self.compose_send_pending = false;
-                            sender.input(Msg::Send);
-                        } else if self.compose.is_visible() && gen == self.compose_save_gen {
-                            self.show_toast("Draft saved", &sender);
+                    Ok(_) if self.compose.is_visible() && gen == self.compose_save_gen => {
+                        self.set_compose_status("Draft saved");
+                    }
+                    Ok(_) => {}
+                    Err(message) => {
+                        self.compose_dirty = true;
+                        self.set_compose_status(&message);
+                        if !self.compose.is_visible() {
+                            self.show_toast(&message, &sender);
                         }
                     }
-                    Err(message) => {
-                        // The retry the close was waiting for failed; do not
-                        // leave the flag armed for the next window.
-                        self.compose_close_pending = false;
-                        self.show_toast(&message, &sender);
-                    }
                 }
-                if draft_save_retry(
-                    self.compose_dirty,
-                    self.compose.is_visible(),
-                    self.compose_close_pending,
-                ) {
-                    let next = self.compose_save_gen;
-                    self.save_current_draft(next, &sender);
-                } else {
-                    self.compose_close_pending = false;
-                }
+                self.resume_compose_write(succeeded, !succeeded, &sender);
             }
             Msg::CloseCompose => {
+                if self.compose_queueing || self.compose_send_pending {
+                    return;
+                }
+                self.compose_attachment_pending = None;
+                let effect = compose_close_effect(self.compose_dirty, self.compose_save_inflight);
+                self.compose_close_pending = effect != ComposeCloseEffect::Hide;
                 if self.compose_dirty {
                     self.compose_save_gen = self.compose_save_gen.wrapping_add(1);
-                    if self.compose_save_inflight {
-                        // The door that saves refuses while a write is out,
-                        // so record that the close is waiting on it: the
-                        // retry in `Msg::DraftSaved` is what writes the
-                        // edits made since that write started.
-                        self.compose_close_pending = true;
-                    } else {
-                        self.save_current_draft(self.compose_save_gen, &sender);
-                    }
+                }
+                if effect == ComposeCloseEffect::SaveAndHide {
+                    self.save_current_draft(self.compose_save_gen, &sender);
                 }
                 self.compose.set_visible(false);
             }
             Msg::DiscardDraft => {
+                if self.compose_queueing || self.compose_send_pending {
+                    return;
+                }
+                self.compose_close_pending = false;
+                self.compose_attachment_pending = None;
                 if self.compose_save_inflight {
                     // A background save is on its way to writing this very
                     // draft id back. Park the delete on its answer instead
                     // of racing it for the `core` lock.
                     if let Some(account) = self.compose_account.clone() {
-                        self.compose_discard_pending = Some(PendingDiscard {
+                        self.compose_discard_pending.push(PendingDiscard {
                             session: self.compose_session,
                             account,
                             draft: self.compose_draft_id.clone(),
@@ -15919,59 +16323,44 @@ impl SimpleComponent for App {
                 }
                 let dialog = gtk::FileDialog::builder().title("Attach a file").build();
                 let tx = sender.input_sender().clone();
+                let session = self.compose_session;
                 dialog.open(Some(&self.compose), gio::Cancellable::NONE, move |result| {
                     if let Ok(file) = result {
                         if let Some(path) = file.path() {
-                            tx.emit(Msg::AttachmentPicked(path));
+                            tx.emit(Msg::AttachmentPicked { session, path });
                         }
                     }
                 });
             }
-            Msg::AttachmentPicked(path) => {
-                let Some(account_id) = self.compose_account.clone() else {
+            Msg::AttachmentPicked { session, path } => {
+                if !compose_reply_is_current(self.compose_session, session)
+                    || !self.compose.is_visible()
+                {
                     return;
-                };
-                self.compose_save_inflight = true;
-                self.compose_dirty = false;
-                let core = Arc::clone(&self.core);
-                let session = self.compose_session;
-                let draft_id = self.compose_draft_id.clone();
-                let content = self.compose_content();
-                let tx = sender.input_sender().clone();
-                std::thread::spawn(move || {
-                    let result = (|| {
-                        let locked = core.lock().unwrap();
-                        let draft = locked
-                            .save_draft(&account_id, draft_id.as_ref(), content)
-                            .map_err(|err| err.message)?;
-                        locked
-                            .attach_to_draft(&account_id, &draft.id, &path)
-                            .map_err(|err| err.message)?;
-                        let attachments = locked
-                            .list_draft_attachments(&account_id, &draft.id)
-                            .map_err(|err| err.message)?;
-                        Ok((draft.id, attachments))
-                    })();
-                    tx.emit(Msg::AttachmentAdded { session, result });
-                });
+                }
+                if self.compose_save_inflight {
+                    self.compose_attachment_pending = Some(path);
+                    return;
+                }
+                self.begin_compose_attachment(path, &sender);
             }
-            Msg::AttachmentAdded { session, result } => {
-                if !compose_reply_is_current(self.compose_session, session) {
+            Msg::AttachmentAdded {
+                session,
+                draft_id,
+                content_save_failed,
+                result,
+            } => {
+                if !self.settle_compose_write(session, draft_id, &sender) {
                     return;
                 }
-                self.compose_save_inflight = false;
+                let succeeded = result.is_ok();
                 match result {
-                    Ok((draft_id, attachments)) => {
-                        self.compose_draft_id = Some(draft_id);
-                        self.compose_attachments = attachments;
-                        self.refill_compose_attachments(&sender);
-                        self.refill_forward_attachment_choices(&sender);
-                    }
-                    Err(message) => {
-                        self.show_toast(&message, &sender);
-                        self.refill_forward_attachment_choices(&sender);
-                    }
+                    Ok(attachments) => self.compose_attachments = attachments,
+                    Err(message) => self.set_compose_status(&message),
                 }
+                self.refill_compose_attachments(&sender);
+                self.refill_forward_attachment_choices(&sender);
+                self.resume_compose_write(succeeded, content_save_failed, &sender);
             }
             Msg::ForwardAttachmentToggled {
                 attachment,
@@ -16003,21 +16392,20 @@ impl SimpleComponent for App {
                         return;
                     }
                     self.compose_save_inflight = true;
-                    let core = Arc::clone(&self.core);
                     let session = self.compose_session;
                     let tx = sender.input_sender().clone();
-                    std::thread::spawn(move || {
-                        let result = (|| {
-                            let locked = core.lock().unwrap();
-                            locked
-                                .attach_to_draft(&account_id, &draft_id, &path)
-                                .map_err(|err| err.message)?;
-                            let attachments = locked
-                                .list_draft_attachments(&account_id, &draft_id)
-                                .map_err(|err| err.message)?;
-                            Ok((draft_id, attachments))
-                        })();
-                        tx.emit(Msg::AttachmentAdded { session, result });
+                    self.mail_writer.run(move |core| {
+                        let result = with_retries(core, |core| {
+                            core.attach_to_draft(&account_id, &draft_id, &path)
+                        })
+                        .and_then(|_| core.list_draft_attachments(&account_id, &draft_id))
+                        .map_err(|err| err.message);
+                        tx.emit(Msg::AttachmentAdded {
+                            session,
+                            draft_id: Some(draft_id),
+                            content_save_failed: false,
+                            result,
+                        });
                     });
                 } else {
                     let Some(draft_attachment) = self
@@ -16029,21 +16417,7 @@ impl SimpleComponent for App {
                         return;
                     };
                     let id = draft_attachment.id.clone();
-                    let result = {
-                        let core = self.core.lock().unwrap();
-                        core.remove_draft_attachment(&account_id, &draft_id, &id)
-                    };
-                    match result {
-                        Ok(_) => {
-                            self.compose_attachments.retain(|item| item.id != id);
-                            self.refill_compose_attachments(&sender);
-                            self.refill_forward_attachment_choices(&sender);
-                        }
-                        Err(err) => {
-                            self.show_toast(&err.message, &sender);
-                            self.refill_forward_attachment_choices(&sender);
-                        }
-                    }
+                    sender.input(Msg::RemoveAttachment(id));
                 }
             }
             Msg::RemoveAttachment(id) => {
@@ -16110,46 +16484,25 @@ impl SimpleComponent for App {
                 self.attachment_saved(attachment_id, ok, &sender)
             }
             Msg::CloseSearch => self.close_search(),
-            Msg::Send => {
-                if !self.compose.is_visible() || !self.compose_is_sendable() {
-                    return;
-                }
-                if self.compose_save_inflight {
-                    self.compose_send_pending = true;
-                    return;
-                }
-                let Some(account_id) = self.compose_account.clone() else {
-                    return;
-                };
-                self.compose_save_inflight = true;
-                self.compose_dirty = false;
-                let core = Arc::clone(&self.core);
-                let session = self.compose_session;
-                let draft_id = self.compose_draft_id.clone();
-                let content = self.compose_content();
-                let tx = sender.input_sender().clone();
-                std::thread::spawn(move || {
-                    let result = (|| {
-                        let locked = core.lock().unwrap();
-                        let draft = locked
-                            .save_draft(&account_id, draft_id.as_ref(), content)
-                            .map_err(|err| err.message)?;
-                        let operation = locked
-                            .queue_draft_send(&account_id, &draft.id)
-                            .map_err(|err| err.message)?;
-                        Ok((draft.id, operation))
-                    })();
-                    tx.emit(Msg::SendQueued { session, result });
-                });
-            }
-            Msg::SendQueued { session, result } => {
+            Msg::Send => self.begin_compose_send(&sender),
+            Msg::SendQueued {
+                session,
+                draft_id,
+                result,
+            } => {
                 if !compose_reply_is_current(self.compose_session, session) {
                     return;
                 }
                 self.compose_save_inflight = false;
+                self.compose_queueing = false;
+                self.compose_send_pending = false;
+                self.set_compose_busy(false);
+                if let Some(draft_id) = draft_id {
+                    self.compose_draft_id = Some(draft_id);
+                }
                 match result {
-                    Ok((draft_id, operation_id)) => {
-                        self.compose_draft_id = Some(draft_id);
+                    Ok(operation_id) => {
+                        self.compose_close_pending = false;
                         self.pending_send_ops.insert(operation_id);
                         self.compose.set_visible(false);
                         if let Some(handle) = &self.sync_handle {
@@ -16157,7 +16510,10 @@ impl SimpleComponent for App {
                         }
                         self.show_toast("Message queued for sending", &sender);
                     }
-                    Err(message) => self.show_toast(&message, &sender),
+                    Err(message) => {
+                        self.compose_dirty = true;
+                        self.set_compose_status(&message);
+                    }
                 }
             }
             Msg::Refresh => {
@@ -16755,7 +17111,10 @@ impl SimpleComponent for App {
                 // Escape and `nav::escape` never ran: the search box would
                 // not close, the toast would not hide, and both looked like
                 // a key the shell ignores.
-                if self.screen == Screen::Inbox && self.bulk_selection.is_multi(&self.selected) {
+                if !self.compose.is_visible()
+                    && self.screen == Screen::Inbox
+                    && self.bulk_selection.is_multi(&self.selected)
+                {
                     self.clear_bulk_selection();
                 } else {
                     match escape(
@@ -21677,7 +22036,7 @@ mod tests {
         let begin = extract_brace_body(src, "fn begin_response_draft(");
         for required in [
             "compose_quote",
-            "std::thread::spawn",
+            "self.mail_writer.run",
             ".create_response_draft",
             "Msg::ResponseDraftReady",
         ] {
@@ -22458,7 +22817,10 @@ mod tests {
     #[test]
     fn response_result_presents_the_durable_draft_and_forward_choices() {
         let src = include_str!("shell.rs");
-        let ready = extract_brace_body(src, "} => match result {");
+        let ready = source_block(src, concat!(
+            "Msg::ResponseDraftReady {\n                session,\n                request_gen,\n",
+            "                kind,\n                account_id,\n                source_message_id,\n                result,\n            } => {"
+        ));
         for required in [
             "draft.thread_id.clone()",
             "draft.in_reply_to.clone()",
@@ -23390,6 +23752,352 @@ mod tests {
     }
 
     #[test]
+    fn compose_reports_the_invalid_recipient_field_before_queueing() {
+        use ComposeSendValidation::*;
+        let from = "sender@example.com";
+        let to = "recipient@example.com";
+        assert_eq!(
+            compose_send_validation(false, from, to, "", ""),
+            Some(MissingAccount)
+        );
+        assert_eq!(
+            compose_send_validation(true, "", to, "", ""),
+            Some(MissingAccount)
+        );
+        assert_eq!(
+            compose_send_validation(true, from, "", "", ""),
+            Some(MissingTo)
+        );
+        assert_eq!(
+            compose_send_validation(true, from, "invalid", "", ""),
+            Some(InvalidTo)
+        );
+        assert_eq!(
+            compose_send_validation(true, from, to, "invalid", ""),
+            Some(InvalidCc)
+        );
+        assert_eq!(
+            compose_send_validation(true, from, to, "", "invalid"),
+            Some(InvalidBcc)
+        );
+        assert_eq!(
+            compose_send_validation(true, from, to, "cc@example.com", ""),
+            None
+        );
+        assert!(!InvalidCc.message().is_empty());
+        let src = include_str!("shell.rs");
+        let send = source_block(src, "fn begin_compose_send(");
+        assert!(
+            send.find("compose_send_validation(").unwrap()
+                < send.find("self.mail_writer.run").unwrap()
+        );
+        assert!(send.contains("self.set_compose_status(error.message())"));
+        assert!(send.contains("self.compose_to.grab_focus()"));
+    }
+
+    #[test]
+    fn a_close_reserves_both_new_saves_and_unchanged_inflight_saves_until_settled() {
+        use ComposeCloseEffect::*;
+        assert_eq!(
+            compose_close_effect(true, false),
+            SaveAndHide,
+            "a close that starts its own save must track the pending close"
+        );
+        assert_eq!(
+            compose_close_effect(false, true),
+            WaitAndHide,
+            "the captured snapshot is not durable just because dirty is already false"
+        );
+        assert_eq!(compose_close_effect(true, true), WaitAndHide);
+        assert_eq!(compose_close_effect(false, false), Hide);
+        assert!(
+            compose_editor_is_reserved(false, true),
+            "a hidden closing editor cannot be replaced by Compose/mailto/Reply"
+        );
+        assert!(!compose_editor_is_reserved(false, false));
+
+        let mut core = Core::memory().unwrap();
+        let content = DraftContent {
+            from: "sender@example.com".into(),
+            body: "unsaved text".into(),
+            ..Default::default()
+        };
+        let (_, save_failed, result) = save_and_attach_compose(
+            &mut core,
+            &AccountId("missing".into()),
+            None,
+            content,
+            Path::new("missing.txt"),
+        );
+        assert!(result.is_err() && save_failed);
+        let pending_close = compose_close_effect(true, false) != Hide;
+        assert!(
+            compose_editor_is_reserved(false, pending_close),
+            "even a failed write preserves the hidden editor's ownership"
+        );
+
+        let src = include_str!("shell.rs");
+        let close = source_block(src, "Msg::CloseCompose => {");
+        assert!(
+            close
+                .find("self.compose_close_pending = effect != ComposeCloseEffect::Hide")
+                .unwrap()
+                < close.find("self.save_current_draft(").unwrap()
+        );
+        let resume = source_block(src, "fn resume_compose_write(");
+        let failure = source_block(resume, "if content_save_failed {");
+        assert!(failure.contains("self.compose.present()"));
+        assert!(!failure.contains("self.compose_close_pending = false"));
+        assert!(
+            resume.contains("else if !content_save_failed"),
+            "a failed content save cannot release the close reservation"
+        );
+        for marker in [
+            "fn open_mailto_compose(",
+            "fn begin_response_draft(",
+            "Msg::Compose if inbox => {",
+        ] {
+            assert!(source_block(src, marker).contains("self.present_existing_compose("));
+        }
+        let existing = source_block(src, "fn present_existing_compose(");
+        assert!(existing.contains(
+            "compose_editor_is_reserved(self.compose.is_visible(), self.compose_close_pending)"
+        ));
+    }
+
+    #[test]
+    fn discards_waiting_on_two_sessions_keep_both_draft_identities() {
+        let mut core = Core::memory().unwrap();
+        let account = core
+            .add_account(
+                &gmail_form("sender@example.com"),
+                "fixture",
+                &NoProbeConnector,
+            )
+            .unwrap();
+        let mut pending = Vec::new();
+        for (session, body) in [(7, "first discarded draft"), (8, "second discarded draft")] {
+            let draft = core
+                .save_draft(
+                    &account,
+                    None,
+                    DraftContent {
+                        from: "sender@example.com".into(),
+                        body: body.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            pending.push(PendingDiscard {
+                session,
+                account: account.clone(),
+                draft: Some(draft.id),
+            });
+        }
+        assert_ne!(pending[0].draft, pending[1].draft);
+        assert!(take_pending_discard(&mut pending, 99).is_none());
+        for session in [8, 7] {
+            let discarded = take_pending_discard(&mut pending, session).unwrap();
+            assert_eq!(discarded.session, session);
+            core.delete_draft(&discarded.account, &discarded.draft.unwrap())
+                .unwrap();
+        }
+        assert!(pending.is_empty());
+        assert!(core.list_drafts(&account).unwrap().is_empty());
+        let src = include_str!("shell.rs");
+        assert!(source_block(src, "Msg::DiscardDraft => {")
+            .contains("self.compose_discard_pending.push(PendingDiscard {"));
+        assert!(source_block(src, "fn settle_compose_write(")
+            .contains("take_pending_discard(&mut self.compose_discard_pending, session)"));
+    }
+
+    #[test]
+    fn an_attachment_failure_distinguishes_saved_text_from_a_failed_content_save() {
+        let mut core = Core::memory().unwrap();
+        let account = core
+            .add_account(
+                &gmail_form("sender@example.com"),
+                "fixture",
+                &NoProbeConnector,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.txt");
+        let content = DraftContent {
+            from: "sender@example.com".into(),
+            to: "recipient@example.com".into(),
+            body: "Keep the captured text even without the attachment".into(),
+            ..Default::default()
+        };
+        let (draft, save_failed, attachment) =
+            save_and_attach_compose(&mut core, &account, None, content.clone(), &missing);
+        assert!(attachment.is_err(), "the fixture attachment does not exist");
+        assert!(
+            !save_failed,
+            "only the attachment failed; the text is on disk"
+        );
+        let draft = draft.unwrap();
+        assert_eq!(core.get_draft(&account, &draft).unwrap().body, content.body);
+        let (_, save_failed, result) = save_and_attach_compose(
+            &mut core,
+            &AccountId("missing-account".into()),
+            None,
+            content,
+            &missing,
+        );
+        assert!(result.is_err());
+        assert!(
+            save_failed,
+            "the editor must restore dirty when the text was not saved"
+        );
+
+        let src = include_str!("shell.rs");
+        let resume = source_block(src, "fn resume_compose_write(");
+        assert!(resume.contains("if content_save_failed"));
+        assert!(resume.contains("self.compose_dirty = true"));
+        assert!(
+            resume.contains("self.compose.present()"),
+            "a failed Close must return the unsaved editor"
+        );
+        let compact = compact_source(resume);
+        assert!(
+            compact.contains("if!content_save_failed&&draft_save_retry("),
+            "new edits and a pending Close still earn a save when only the attachment failed"
+        );
+        assert!(!compact.contains("ifsucceeded&&draft_save_retry("));
+    }
+
+    #[test]
+    fn write_handoffs_reserve_the_next_operation_before_queued_input_can_run() {
+        let src = include_str!("shell.rs");
+        let resume = source_block(src, "fn resume_compose_write(");
+        assert!(resume.contains("self.begin_compose_attachment(path, sender)"));
+        assert!(resume.contains("self.begin_compose_send(sender)"));
+        assert!(
+            !resume.contains("sender.input("),
+            "deferred messages leave an unreserved input turn"
+        );
+        for marker in ["fn begin_compose_attachment(", "fn begin_compose_send("] {
+            let start = source_block(src, marker);
+            assert!(
+                start.find("self.compose_save_inflight = true").unwrap()
+                    < start.find("self.mail_writer.run").unwrap()
+            );
+        }
+        assert!(src.contains("Msg::Send => self.begin_compose_send(&sender)"));
+        let compose = source_block(src, "Msg::Compose if inbox => {");
+        assert!(compose.find("if self.present_existing_compose(&sender)").unwrap()
+            < compose.find("self.compose_kind = ComposeKind::New").unwrap(),
+            "Compose must present the existing editor before touching its session or queued snapshot");
+    }
+
+    #[test]
+    fn a_delayed_response_draft_cannot_replace_a_new_editor_or_a_later_response() {
+        assert!(response_draft_is_current(7, 7, 2, 2, false));
+        assert!(
+            !response_draft_is_current(8, 7, 2, 2, false),
+            "a new Compose was opened and closed"
+        );
+        assert!(
+            !response_draft_is_current(7, 7, 3, 2, false),
+            "a later Reply superseded this one"
+        );
+        assert!(
+            !response_draft_is_current(7, 7, 2, 2, true),
+            "never overwrite a visible editor"
+        );
+        let src = include_str!("shell.rs");
+        let response = source_block(src, concat!(
+            "Msg::ResponseDraftReady {\n                session,\n                request_gen,\n",
+            "                kind,\n                account_id,\n                source_message_id,\n                result,\n            } => {"
+        ));
+        assert!(
+            response.find("if !response_draft_is_current(").unwrap()
+                < response.find("self.present_compose(").unwrap()
+        );
+    }
+
+    #[test]
+    fn compose_queue_failure_keeps_one_editable_draft_for_a_corrected_retry() {
+        let mut core = Core::memory().unwrap();
+        let account = core
+            .add_account(
+                &gmail_form("sender@example.com"),
+                "fixture",
+                &NoProbeConnector,
+            )
+            .unwrap();
+        let content = DraftContent {
+            from: "sender@example.com".into(),
+            to: "recipient@example.com".into(),
+            cc: "invalid-address".into(),
+            subject: "Fixture subject".into(),
+            body: "Keep the whole message on failure".into(),
+            ..Default::default()
+        };
+        let (draft, failed) = save_and_queue_compose(&mut core, &account, None, content.clone());
+        assert!(failed.is_err());
+        let draft = draft.expect("the successfully saved draft must remain addressable");
+        assert_eq!(core.list_drafts(&account).unwrap().len(), 1);
+        assert_eq!(core.get_draft(&account, &draft).unwrap().body, content.body);
+
+        let mut corrected = content;
+        corrected.cc.clear();
+        let (retried, queued) =
+            save_and_queue_compose(&mut core, &account, Some(draft.clone()), corrected);
+        assert!(queued.is_ok());
+        assert_eq!(retried, Some(draft));
+        assert_eq!(
+            core.list_drafts(&account).unwrap().len(),
+            0,
+            "the queued draft is hidden; an unreachable duplicate would remain in Drafts"
+        );
+    }
+
+    #[test]
+    fn compose_writes_never_borrow_the_gtk_core_handle() {
+        let src = include_str!("shell.rs");
+        for marker in [
+            "fn save_current_draft(",
+            "fn begin_response_draft(",
+            "fn begin_compose_attachment(",
+            "Msg::ForwardAttachmentToggled {\n                attachment,\n                selected,\n            } => {",
+            "fn begin_compose_send(",
+        ] {
+            let body = source_block(src, marker);
+            assert!(!body.contains("self.core"), "{marker} must not share GTK's lock");
+            assert!(body.contains("self.mail_writer.run"), "{marker} must use the dedicated writer");
+        }
+    }
+
+    #[test]
+    fn send_locks_the_snapshot_until_queueing_finishes_and_reports_errors_in_compose() {
+        let src = include_str!("shell.rs");
+        let send = source_block(src, "fn begin_compose_send(");
+        assert!(compact_source(send).contains("self.compose_queueing||"));
+        assert!(
+            send.find("self.compose_queueing = true").unwrap()
+                < send.find("self.mail_writer.run").unwrap()
+        );
+        assert!(send.contains("self.set_compose_busy(true)"));
+        for marker in ["Msg::CloseCompose => {", "Msg::DiscardDraft => {"] {
+            assert!(source_block(src, marker)
+                .contains("self.compose_queueing || self.compose_send_pending"));
+        }
+        let busy = source_block(src, "fn set_compose_busy(");
+        assert!(busy.contains("content.set_sensitive(!busy)"));
+        let queued = source_block(
+            src,
+            concat!(
+                "Msg::SendQueued {\n                session,\n",
+                "                draft_id,\n                result,\n            } => {"
+            ),
+        );
+        assert!(queued.contains("self.set_compose_status(&message)"));
+        assert!(queued.contains("self.set_compose_busy(false)"));
+    }
+
+    #[test]
     fn compose_send_stays_off_until_to_looks_like_an_address() {
         assert!(compose_send_ready("me@example.com", "jane@example.com"));
         assert!(compose_send_ready(
@@ -23737,8 +24445,7 @@ mod tests {
             .split_once("self.list.clear()")
             .expect("the refresh must be able to replace the model");
         assert!(
-            before_clear.contains("if rows == self.rendered_rows() {")
-                && before_clear.contains("return;"),
+            before_clear.contains("if rows == rendered {") && before_clear.contains("return;"),
             "the equality check must come before the model is touched"
         );
         assert!(
@@ -23749,6 +24456,66 @@ mod tests {
             apply.contains("glib::idle_add_local_once"),
             "on the next main-loop turn: the adjustment does not know its                  upper until GTK has laid the new rows out"
         );
+    }
+
+    #[test]
+    fn refreshed_flags_and_snippets_keep_the_same_row_identities() {
+        let threads = vec![stub_thread("newer"), stub_thread("older")];
+        let (before, _) = stamp_headers(&threads, 1_700_000_000, None);
+        let mut changed = threads.clone();
+        changed[0].set_unread(!threads[0].unread());
+        changed[1].starred = true;
+        changed[1].preview = "A newly downloaded preview".into();
+        let (after, _) = stamp_headers(&changed, 1_700_000_000, None);
+        assert_ne!(before, after);
+        assert!(same_row_identity_order(&before, &after));
+    }
+
+    #[test]
+    fn structural_refreshes_require_a_new_list_layout() {
+        let threads = vec![stub_thread("newer"), stub_thread("older")];
+        let (before, _) = stamp_headers(&threads, 1_700_000_000, None);
+        let mut reordered = before.clone();
+        reordered.swap(1, 2);
+        assert!(!same_row_identity_order(&before, &reordered));
+        assert!(!same_row_identity_order(&before, &before[..2]));
+        let mut new_group = before.clone();
+        new_group[0] = ListRow::Header("Yesterday".into());
+        assert!(!same_row_identity_order(&before, &new_group));
+        let mut other_account = threads;
+        other_account[0].account_id = AccountId("another-account".into());
+        let (other_account, _) = stamp_headers(&other_account, 1_700_000_000, None);
+        assert!(!same_row_identity_order(&before, &other_account));
+    }
+
+    #[test]
+    fn a_changed_card_refresh_never_replaces_the_store_or_selection() {
+        let src = include_str!("shell.rs");
+        let patch = extract_brace_body(src, "if same_row_identity_order(&rendered, &rows) {");
+        for required in [
+            "rows::repaint_live_row(",
+            "item.borrow_mut()",
+            "item.row = row;",
+            "self.list_next = page.next;",
+            "self.list_prev = page.prev;",
+            "self.header_carry = last;",
+            "return;",
+        ] {
+            assert!(
+                patch.contains(required),
+                "missing refresh update: {required}"
+            );
+        }
+        for replacement in [
+            "self.list.clear",
+            "self.list.remove",
+            "restore_bulk_selection",
+        ] {
+            assert!(
+                !patch.contains(replacement),
+                "card refresh must preserve row objects"
+            );
+        }
     }
 
     /// T-107: the owner added a Gmail account and saw no mail. The account
@@ -26813,7 +27580,7 @@ mod tests {
             !save.contains("self.current_account"),
             "saving a draft must use the account that owns the draft"
         );
-        let send = extract_brace_body(src, "Msg::Send => {");
+        let send = extract_brace_body(src, "fn begin_compose_send(");
         assert!(
             !send.contains("self.current_account"),
             "sending must use the account that owns the draft"
@@ -26936,7 +27703,9 @@ mod tests {
     #[test]
     fn a_parked_discard_outlives_the_window_that_asked_for_it() {
         let src = include_str!("shell.rs");
-        let arm = source_block(src, DRAFT_SAVED_ARM);
+        let saved = source_block(src, DRAFT_SAVED_ARM);
+        assert!(saved.contains("self.settle_compose_write(session, saved_draft, &sender)"));
+        let arm = source_block(src, "fn settle_compose_write(");
         let discard = arm
             .find("compose_discard_pending")
             .expect("DraftSaved settles a parked discard");
@@ -26982,7 +27751,7 @@ mod tests {
     fn the_attachment_doors_also_act_on_the_drafts_account() {
         let src = include_str!("shell.rs");
         for marker in [
-            "Msg::AttachmentPicked(path) => {",
+            "Msg::AttachmentPicked { session, path } => {",
             "Msg::RemoveAttachment(id) => {",
         ] {
             let arm = extract_brace_body(src, marker);
@@ -27321,16 +28090,41 @@ mod tests {
         );
         for marker in [
             DRAFT_SAVED_ARM,
-            "Msg::AttachmentAdded { session, result } => {",
-            "Msg::SendQueued { session, result } => {",
+            concat!(
+                "Msg::AttachmentAdded {\n                session,\n",
+                "                draft_id,\n                content_save_failed,\n                result,\n            } => {"
+            ),
         ] {
             let arm = source_block(src, marker);
-            assert!(
-                arm.contains("compose_session"),
-                "{marker} reassigns compose_draft_id, so it must first check \
-                 that the reply belongs to the compose session on screen"
-            );
+            assert!(arm.contains("self.settle_compose_write("));
+            assert!(arm.contains("self.resume_compose_write(succeeded,"));
         }
+        let resumed = source_block(src, "fn resume_compose_write(");
+        assert!(
+            resumed
+                .find("self.compose_attachment_pending.take()")
+                .unwrap()
+                < resumed.find("if self.compose_send_pending").unwrap(),
+            "an attachment chosen during autosave must be attached before Send resumes"
+        );
+        let settled = source_block(src, "fn settle_compose_write(");
+        assert!(
+            settled.find("if !compose_reply_is_current").unwrap()
+                < settled.find("self.compose_draft_id = Some(draft)").unwrap()
+        );
+        let queued = source_block(
+            src,
+            concat!(
+                "Msg::SendQueued {\n                session,\n",
+                "                draft_id,\n                result,\n            } => {"
+            ),
+        );
+        assert!(
+            queued.find("if !compose_reply_is_current").unwrap()
+                < queued
+                    .find("self.compose_draft_id = Some(draft_id)")
+                    .unwrap()
+        );
     }
 
     /// T-143 left Star out of the mail_writer move on purpose ("не входит:
@@ -27896,7 +28690,7 @@ mod tests {
             "To is the clicked address"
         );
         assert!(
-            door.contains("if self.compose.is_visible() {") && door.contains("return;"),
+            door.contains("if self.present_existing_compose(sender) {") && door.contains("return;"),
             "a letter already being written is never overwritten by a mailto"
         );
     }
